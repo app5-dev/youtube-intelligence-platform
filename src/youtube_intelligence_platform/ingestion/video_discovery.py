@@ -28,19 +28,30 @@ class VideoDiscovery:
             "contentDetails"
         ]["relatedPlaylists"]["uploads"]
 
-        checkpoint_path = (
-            self.checkpoint_dir
-            / f"{channel_id}_backfill.json"
-        )
-
-        checkpoint = load_checkpoint(
-            checkpoint_path, channel_id
-        )
 
         if self.registry is not None:
-            known_ids = self.registry.get_ingested_ids(channel_id)
+            # PostgreSQL is the source of truth for
+            # successfully ingested video IDs.
+            known_ids = self.registry.get_ingested_ids(
+                channel_id
+            )
         else:
-            known_ids = set(checkpoint["processed_video_ids"])
+            # Legacy compatibility for filesystem-based
+            # discovery workflows.
+            checkpoint_path = (
+                self.checkpoint_dir
+                / f"{channel_id}_backfill.json"
+            )
+
+            checkpoint = load_checkpoint(
+                checkpoint_path,
+                channel_id,
+            )
+
+            known_ids = set(
+                checkpoint["processed_video_ids"]
+            )
+
 
         discovered_ids = []
         seen = set()

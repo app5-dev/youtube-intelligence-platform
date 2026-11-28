@@ -1,0 +1,29 @@
+
+FROM python:3.13-slim
+
+WORKDIR /app
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app \
+    UV_PROJECT_ENVIRONMENT=/app/.venv
+
+# Install uv.
+RUN pip install --no-cache-dir uv
+
+# Copy dependency definitions first.
+COPY pyproject.toml uv.lock ./
+
+# Install dependencies without building our project yet.
+RUN uv sync --frozen --no-dev --no-install-project
+
+# Copy application source code.
+COPY src ./src
+COPY scripts ./scripts
+COPY config ./config
+
+# Use the virtual environment by default.
+ENV PATH="/app/.venv/bin:$PATH"
+
+# Execute a daily ingestion cycle when explicitly requested.
+CMD ["python", "-m", "scripts.run_daily_ingestion_postgres"]

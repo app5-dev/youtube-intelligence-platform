@@ -1,4 +1,7 @@
 
+from src.youtube_intelligence_platform.storage.models import (
+    BronzeWriteResult,
+)
 class PostgresDailyVideoWorker:
     def __init__(self, client, storage, queue, registry, completion):
         self.client = client
@@ -66,25 +69,43 @@ class PostgresDailyVideoWorker:
                 ),
             }
 
-        # Step 1: Persist the raw records.
-        path = self.storage.save_videos(
+
+        # Step 1: Persist raw API responses.
+        bronze_result = self.storage.save_videos(
             videos,
             channel_id,
             operation="video_initial",
         )
 
-        # Step 2: Atomically register videos and complete tasks.
-        completed = self.completion.complete(
-            channel_id,
-            returned_ids,
-            bronze_path=str(path),
-        )
+        # Step 2: Complete ingestion transactionally.
+        if isinstance(bronze_result, BronzeWriteResult):
+            # New HDFS batch catalog workflow.
+            completed = self.completion.complete_hdfs_batch(
+                channel_id=channel_id,
+                video_ids=returned_ids,
+                batch=bronze_result,
+            )
+
+            bronze_location = (
+                f"hdfs:/youtube/bronze/"
+                f"{bronze_result.storage_key}"
+            )
+
+        else:
+            # Existing local Bronze workflow.
+            completed = self.completion.complete(
+                channel_id,
+                returned_ids,
+                bronze_path=str(bronze_result),
+            )
+
+            bronze_location = str(bronze_result)
 
         remaining = len(
             self.queue.load(channel_id)["pending_video_ids"]
         )
 
-        print("Bronze saved:", path)
+        print("Bronze saved:", bronze_location)
         print("Tasks completed:", completed)
         print("Remaining pending:", remaining)
 
@@ -92,3 +113,4 @@ class PostgresDailyVideoWorker:
             "saved": completed,
             "remaining": remaining,
         }
+

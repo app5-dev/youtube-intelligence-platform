@@ -1,0 +1,35 @@
+
+name: youtube-ingestion
+
+services:
+  ingestion:
+    image: youtube-ingestion:dev
+
+    env_file:
+      - ../../.env
+
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      HDFS_WEBHDFS_URL: http://namenode:9870
+      HDFS_ROOT: /youtube/bronze
+
+    networks:
+      - postgres_network
+      - hdfs_network
+
+    # Connectivity-only command.
+    # Real ingestion is not enabled yet.
+    command:
+      - python
+      - -c
+      - "print('Ingestion container ready')"
+
+networks:
+  postgres_network:
+    external: true
+    name: youtube-intelligence-platform_youtube-network
+
+  hdfs_network:
+    external: true
+    name: youtube-hdfs_hdfs_network

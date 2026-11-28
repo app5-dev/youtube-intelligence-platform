@@ -5,14 +5,17 @@ import sys
 from src.youtube_intelligence_platform.api.youtube_client import (
     YouTubeClient,
 )
-from src.youtube_intelligence_platform.storage.bronze import (
-    BronzeStorage,
+from src.youtube_intelligence_platform.ingestion.daily_discovery import (
+    DailyDiscovery,
+)
+from src.youtube_intelligence_platform.storage.hdfs_bronze import (
+    HDFSBronzeStorage,
 )
 from src.youtube_intelligence_platform.ingestion.channel_registry import (
     load_channels,
 )
-from src.youtube_intelligence_platform.ingestion.daily_discovery import (
-    DailyDiscovery,
+from src.youtube_intelligence_platform.ingestion.postgres_discovery_state import (
+    PostgresDiscoveryState,
 )
 from src.youtube_intelligence_platform.ingestion.discovery_state import (
     DiscoveryState,
@@ -34,8 +37,9 @@ from src.youtube_intelligence_platform.database.connection import (
 )
 
 
-MAX_PAGES = 2
-BATCH_SIZE = 50
+
+MAX_PAGES = 1
+BATCH_SIZE = 10
 
 logging.basicConfig(
     level=logging.INFO,
@@ -74,11 +78,11 @@ def main():
     registry = PostgresIngestedRegistry()
     completion = PostgresIngestionCompletion()
 
-    # Keep local Bronze for now.
-    storage = BronzeStorage()
+    # Store new raw video batches directly in HDFS.
+    storage = HDFSBronzeStorage()
 
-    # Discovery state is still stored locally.
-    discovery_state = DiscoveryState()
+    # Store daily discovery state in PostgreSQL.
+    discovery_state = PostgresDiscoveryState()
 
     client = YouTubeClient()
 
