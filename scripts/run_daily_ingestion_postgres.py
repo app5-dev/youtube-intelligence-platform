@@ -38,8 +38,8 @@ from src.youtube_intelligence_platform.database.connection import (
 
 
 
-MAX_PAGES = 1
-BATCH_SIZE = 10
+MAX_PAGES = 2
+BATCH_SIZE = 50
 
 logging.basicConfig(
     level=logging.INFO,

@@ -1,4 +1,9 @@
 
+from datetime import datetime, timezone
+from uuid import uuid4
+
+from psycopg.types.json import Jsonb
+
 from src.youtube_intelligence_platform.database.connection import (
     get_db_connection,
 )
@@ -118,6 +123,9 @@ class PostgresIngestionCompletion:
                     raise RuntimeError(
                         "Not all tasks were completed"
                     )
+                
+                
+
 
         # Exiting the connection context commits
         # only if no exception occurred.
@@ -333,6 +341,101 @@ class PostgresIngestionCompletion:
                 if completed != len(video_ids):
                     raise RuntimeError(
                         "Not all tasks were completed"
+                    )
+
+                # 5. Register an event in the transactional outbox.
+                event_id = uuid4()
+                event_type = "bronze.video_batch.published.v1"
+                topic = "youtube.bronze.video-batches.v1"
+
+                payload = {
+                    "event_id": str(event_id),
+                    "event_type": event_type,
+                    "schema_version": 1,
+                    "batch_id": batch.batch_id,
+                    "channel_id": channel_id,
+                    "operation": "video_initial",
+                    "storage_backend": batch.storage_backend,
+                    "storage_key": batch.storage_key,
+                    "record_count": batch.record_count,
+                    "checksum_sha256": batch.checksum_sha256,
+                    "occurred_at": datetime.now(
+                        timezone.utc
+                    ).isoformat(),
+                }
+
+                cursor.execute(
+                    """
+                    INSERT INTO ingestion.outbox_events (
+                        event_id,
+                        event_type,
+                        aggregate_id,
+                        topic,
+                        event_key,
+                        payload,
+                        status
+                    )
+                    VALUES (
+                        %s, %s, %s, %s, %s, %s, 'PENDING'
+                    )
+                    ON CONFLICT (aggregate_id, event_type)
+                    DO NOTHING
+                    """,
+                    (
+                        event_id,
+                        event_type,
+                        batch.batch_id,
+                        topic,
+                        channel_id,
+                        Jsonb(payload),
+                    ),
+                )
+
+                # Validate any existing event for this batch.
+                cursor.execute(
+                    """
+                    SELECT topic, event_key, payload
+                    FROM ingestion.outbox_events
+                    WHERE aggregate_id = %s
+                      AND event_type = %s
+                    """,
+                    (batch.batch_id, event_type),
+                )
+
+                stored_event = cursor.fetchone()
+
+                if stored_event is None:
+                    raise RuntimeError(
+                        "Outbox event registration failed"
+                    )
+
+                stored_topic, stored_key, stored_payload = (
+                    stored_event
+                )
+
+                fields = (
+                    "event_type",
+                    "schema_version",
+                    "batch_id",
+                    "channel_id",
+                    "operation",
+                    "storage_backend",
+                    "storage_key",
+                    "record_count",
+                    "checksum_sha256",
+                )
+
+                if (
+                    stored_topic != topic
+                    or stored_key != channel_id
+                    or any(
+                        stored_payload.get(field)
+                        != payload[field]
+                        for field in fields
+                    )
+                ):
+                    raise ValueError(
+                        "Existing outbox event metadata mismatch"
                     )
 
         return completed

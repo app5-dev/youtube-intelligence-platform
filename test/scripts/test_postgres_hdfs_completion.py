@@ -81,6 +81,53 @@ def main():
 
         assert completed == 2
 
+
+        # Verify the outbox event committed with the batch.
+        events = execute(
+            """
+            SELECT
+                event_id,
+                event_type,
+                aggregate_id,
+                topic,
+                event_key,
+                payload,
+                status
+            FROM ingestion.outbox_events
+            WHERE aggregate_id = %s
+            """,
+            (batch.batch_id,),
+            fetch=True,
+        )
+
+        assert len(events) == 1
+
+        (
+            event_id,
+            event_type,
+            aggregate_id,
+            topic,
+            event_key,
+            payload,
+            status,
+        ) = events[0]
+
+        assert event_type == "bronze.video_batch.published.v1"
+        assert aggregate_id == batch.batch_id
+        assert topic == "youtube.bronze.video-batches.v1"
+        assert event_key == channel_id
+        assert status == "PENDING"
+
+        assert payload["event_id"] == str(event_id)
+        assert payload["batch_id"] == batch.batch_id
+        assert payload["channel_id"] == channel_id
+        assert payload["record_count"] == 2
+        assert payload["storage_key"] == batch.storage_key
+        assert payload["checksum_sha256"] == batch.checksum_sha256
+
+        print("Outbox atomic registration: PASSED")
+
+
         records = execute(
             """
             SELECT video_id, bronze_path, batch_id
@@ -192,6 +239,24 @@ def main():
 
         assert rollback_catalog == [(0,)]
 
+
+        # A failed batch transaction must not leave
+        # an outbox event behind.
+        rollback_outbox = execute(
+            """
+            SELECT COUNT(*)
+            FROM ingestion.outbox_events
+            WHERE aggregate_id = %s
+            """,
+            (conflict_batch.batch_id,),
+            fetch=True,
+        )
+
+        assert rollback_outbox == [(0,)]
+
+        print("Outbox transaction rollback: PASSED")
+
+
         conflict_rows = execute(
             """
             SELECT bronze_path, batch_id
@@ -226,54 +291,86 @@ def main():
         print("4. Existing reference protection: PASSED")
         print("POSTGRES + HDFS INTEGRATION: PASSED")
 
-    finally:
-        # Delete database fixtures in foreign-key order.
-        # This targets only the randomly generated test channel.
-        try:
-            execute(
-                """
-                DELETE FROM ingestion.ingested_videos
-                WHERE channel_id = %s
-                """,
-                (channel_id,),
-            )
-            execute(
-                """
-                DELETE FROM ingestion.ingestion_tasks
-                WHERE channel_id = %s
-                """,
-                (channel_id,),
-            )
-            execute(
-                """
-                DELETE FROM ingestion.bronze_batches
-                WHERE channel_id = %s
-                """,
-                (channel_id,),
-            )
-            execute(
-                """
-                DELETE FROM ingestion.channels
-                WHERE channel_id = %s
-                """,
-                (channel_id,),
-            )
-            print("PostgreSQL cleanup: PASSED")
-        finally:
-            # Remove only the isolated HDFS test directory.
-            response = requests.delete(
-                storage._url(hdfs_root),
-                params=storage._params(
-                    "DELETE", recursive="true"
-                ),
-                timeout=20,
-            )
 
-            if response.status_code != 404:
+    
+    finally:
+        try:
+            # Clean PostgreSQL test data in one transaction.
+            with get_db_connection() as conn:
+                with conn.cursor() as cursor:
+
+                    cursor.execute(
+                        """
+                        DELETE FROM ingestion.outbox_events
+                        WHERE aggregate_id IN (
+                            SELECT batch_id
+                            FROM ingestion.bronze_batches
+                            WHERE channel_id = %s
+                        )
+                        """,
+                        (channel_id,),
+                    )
+
+                    cursor.execute(
+                        """
+                        DELETE FROM ingestion.ingested_videos
+                        WHERE channel_id = %s
+                        """,
+                        (channel_id,),
+                    )
+
+                    cursor.execute(
+                        """
+                        DELETE FROM ingestion.ingestion_tasks
+                        WHERE channel_id = %s
+                        """,
+                        (channel_id,),
+                    )
+
+                    cursor.execute(
+                        """
+                        DELETE FROM ingestion.bronze_batches
+                        WHERE channel_id = %s
+                        """,
+                        (channel_id,),
+                    )
+
+                    cursor.execute(
+                        """
+                        DELETE FROM ingestion.channels
+                        WHERE channel_id = %s
+                        """,
+                        (channel_id,),
+                    )
+
+            print("PostgreSQL cleanup: PASSED")
+
+        finally:
+            # Attempt HDFS cleanup even if PostgreSQL cleanup fails.
+            if storage._exists(hdfs_root):
+                response = requests.delete(
+                    storage._url(hdfs_root),
+                    params=storage._params(
+                        "DELETE",
+                        recursive="true",
+                    ),
+                    timeout=20,
+                )
+
                 response.raise_for_status()
-                assert response.json()["boolean"] is True
+
+                if response.json().get("boolean") is not True:
+                    raise RuntimeError("HDFS test cleanup failed")
 
             print("HDFS cleanup: PASSED")
+
+
+if __name__ == "__main__":
+    main()
+
+
+    
+
 
 
 if __name__ == "__main__":
