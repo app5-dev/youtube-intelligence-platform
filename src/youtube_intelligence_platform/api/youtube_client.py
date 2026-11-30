@@ -51,7 +51,24 @@ class YouTubeClient:
             timeout=30,
         )
 
-        response.raise_for_status()
+        if not response.ok:
+            try:
+                error = response.json().get("error", {})
+                message = error.get("message", "Unknown API error")
+                reasons = [
+                    item.get("reason")
+                    for item in error.get("errors", [])
+                ]
+            except ValueError:
+                message = "Non-JSON API error"
+                reasons = []
+
+            raise RuntimeError(
+                f"YouTube API request failed: "
+                f"HTTP {response.status_code}, "
+                f"reasons={reasons}, "
+                f"message={message}"
+            )
         return response.json()
 
     def get_channel(self, handle):

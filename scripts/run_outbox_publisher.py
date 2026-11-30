@@ -193,7 +193,11 @@ def process_one(producer):
     )
 
     try:
-        if topic != TOPIC:
+        ALLOWED_TOPICS = {
+            "youtube.bronze.video-batches.v1",
+        }
+
+        if topic not in ALLOWED_TOPICS:
             raise ValueError(
                 f"Unexpected outbox topic: {topic}"
             )
