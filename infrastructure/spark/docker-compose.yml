@@ -1,0 +1,66 @@
+
+name: youtube-spark
+
+services:
+  spark:
+    # Build the project-specific Spark runtime with Kafka support.
+    build:
+      context: .
+      dockerfile: Dockerfile.spark
+
+    # Give the built image a stable name for local development.
+    image: youtube-spark:dev
+    container_name: youtube-spark
+
+    entrypoint:
+      - /bin/sh
+      - -c
+
+    command:
+      - sleep infinity
+
+    environment:
+      # Local Spark networking configuration.
+      SPARK_LOCAL_IP: 127.0.0.1
+
+      # Python interpreter used by PySpark.
+      PYSPARK_PYTHON: python3
+      PYSPARK_DRIVER_PYTHON: python3
+
+      # Python searches this directory to locate
+      # the youtube_intelligence_platform package.
+      PYTHONPATH: /opt/spark/src
+
+      # HDFS NameNode RPC address.
+      HDFS_URI: hdfs://namenode:8020
+
+    volumes:
+      # Application modules, including transformation logic.
+      - ../../src:/opt/spark/src:ro
+
+      # Spark integration and validation tests.
+      - ../../test/scripts/spark:/opt/spark/tests:ro
+
+      # Executable Spark data pipelines.
+      - ../../scripts/transformation:/opt/spark/work:ro
+
+    networks:
+      - hdfs_network
+      # Connect to Kafka for consuming batch notifications.
+      - kafka_network
+
+    ports:
+      - "127.0.0.1:4040:4040"
+
+    restart: unless-stopped
+
+networks:
+  hdfs_network:
+    external: true
+    name: youtube-hdfs_hdfs_network
+
+  kafka_network:
+    # Reuse the network containing the Kafka broker.
+    # This is also the network used by PostgreSQL.
+    external: true
+    name: youtube-intelligence-platform_youtube-network
