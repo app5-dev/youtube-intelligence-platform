@@ -11,7 +11,9 @@ USER root
 # Pinning the version makes the image reproducible.
 # --no-cache-dir avoids storing pip's download cache.
 RUN python3 -m pip install --no-cache-dir \
-    "confluent-kafka==2.16.2"
+    "confluent-kafka==2.16.2" \
+    "psycopg[binary]==3.2.13" \
+    "python-dotenv==1.0.1"
 
 # Restore the Spark runtime identity.
 # This avoids running Spark jobs as root.

@@ -12,6 +12,9 @@ services:
     image: youtube-spark:dev
     container_name: youtube-spark
 
+    env_file:
+      - ../../.env
+
     entrypoint:
       - /bin/sh
       - -c
@@ -20,6 +23,11 @@ services:
       - sleep infinity
 
     environment:
+
+      # PostgreSQL service name inside the Docker network.
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      
       # Local Spark networking configuration.
       SPARK_LOCAL_IP: 127.0.0.1
 

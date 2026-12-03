@@ -1,45 +1,56 @@
 
 """
-Kafka-driven YouTube Bronze-to-Silver Consumer.
+Registry-aware Kafka -> Spark -> Iceberg consumer.
 
 Purpose:
-    Read a Bronze batch notification from Kafka,
-    validate the message, launch the existing PySpark
-    incremental job, and commit the Kafka offset only
-    after that Spark job succeeds.
+    Process one Kafka Bronze-batch notification through the
+    existing Spark job while tracking durable processing
+    state in PostgreSQL.
 
-Processing contract:
-    Kafka event -> Spark job -> Iceberg commit
-                -> synchronous Kafka offset commit
+Order of operations:
+    1. Consume and validate the Kafka notification.
+    2. Register the batch in PostgreSQL.
+    3. Acquire a PostgreSQL processing lease.
+    4. Execute Spark while renewing the lease.
+    5. Mark the batch COMPLETED in PostgreSQL.
+    6. Commit the Kafka offset synchronously.
 
-Safety:
-    - Automatic offset commits are disabled.
-    - Invalid messages are not acknowledged.
-    - Spark failures do not advance the Kafka offset.
-    - Only one message is processed per execution.
-    - Bronze files are never modified.
-    - No Kafka topic is created or deleted.
+Failure behavior:
+    - Spark failures leave the Kafka offset uncommitted.
+    - Active claims are marked FAILED when possible.
+    - Completed batches can be acknowledged on redelivery.
+    - Lost leases prevent successful acknowledgement.
 
 Limitations:
-    - Development implementation, single active consumer.
-    - Blocking subprocess execution is bounded by a timeout.
-    - Does not yet verify HDFS SHA-256 against the event.
-    - No dead-letter queue or permanent retry loop.
+    - Development version; one message per execution.
+    - Run only one controlled Spark writer for now.
+    - HDFS SHA-256 verification is not yet implemented.
+    - No dead-letter queue or bounded retry policy yet.
 """
 
 import argparse
 import json
 import re
 import subprocess
+import time
 import uuid
 
 from confluent_kafka import Consumer, KafkaException
 
+from youtube_intelligence_platform.database.connection import (
+    get_connection,
+)
+from youtube_intelligence_platform.transformation.processing_registry import (
+    register_batch,
+    claim_batch,
+    renew_claim,
+    mark_completed,
+    mark_failed,
+)
 
 TOPIC = "youtube.bronze.video-batches.v1"
-GROUP_ID = "youtube-silver-incremental-v1"
-
-BOOTSTRAP_SERVERS = "kafka:19092"
+GROUP_ID = "youtube-silver-registry-v1"
+BROKER = "kafka:19092"
 
 SPARK_SUBMIT = "/opt/spark/bin/spark-submit"
 SPARK_JOB = "/opt/spark/work/run_incremental_video_batch.py"
@@ -51,12 +62,11 @@ ICEBERG_PACKAGE = (
 
 EVENT_TYPE = "bronze.video_batch.published.v1"
 
-# A bounded job must finish before the Kafka consumer
-# exceeds its maximum poll interval.
+# Spark's maximum execution time and PostgreSQL lease policy.
 SPARK_TIMEOUT_SECONDS = 900
-MAX_POLL_INTERVAL_MS = 1_200_000
+LEASE_SECONDS = 300
+HEARTBEAT_SECONDS = 30
 
-# Only known initial-video paths are accepted.
 STORAGE_PATTERN = re.compile(
     r"^videos/initial/channel_id=([A-Za-z0-9_-]+)/"
     r"batch_([a-f0-9]{64})\.json$"
@@ -66,130 +76,192 @@ SHA256_PATTERN = re.compile(r"^[a-f0-9]{64}$")
 
 
 def parse_args():
-    """Read optional consumer settings from the CLI."""
-
+    """Read consumer group and message polling settings."""
     parser = argparse.ArgumentParser(
-        description="Consume one Kafka Bronze batch event"
+        description="Process one Kafka event into Iceberg Silver"
     )
 
     parser.add_argument(
         "--group-id",
         default=GROUP_ID,
-        help="Stable Kafka consumer group identifier",
+        help="Kafka consumer group to use",
     )
 
     parser.add_argument(
         "--poll-timeout",
         type=float,
-        default=45.0,
-        help="Seconds to wait for a Kafka message",
-    )
-    parser.add_argument(
-        "--fail-after-spark-before-commit",
-        action="store_true",
-        help=(
-            "Simulate a failure after successful Spark processing "
-            "but before committing the Kafka offset"
-        ),
+        default=45,
+        help="Maximum time to wait for a message",
     )
 
     return parser.parse_args()
 
 
-def validate_event(payload):
-    """
-    Validate the Kafka event before launching Spark.
+def validate_event(event):
+    """Validate the Kafka event's required data contract."""
 
-    The event must reference one known HDFS initial-video
-    batch and contain internally consistent identifiers.
+    if not isinstance(event, dict):
+        raise ValueError("Expected a JSON object")
 
-    Returns:
-        A validated event dictionary.
+    if event.get("event_type") != EVENT_TYPE:
+        raise ValueError("Unexpected event type")
 
-    Raises:
-        ValueError for malformed or unsupported events.
-    """
+    if type(event.get("schema_version")) is not int:
+        raise ValueError("Invalid schema version")
 
-    if not isinstance(payload, dict):
-        raise ValueError("Kafka payload must be a JSON object")
-
-    # STEP 1: Validate the event envelope.
-    if payload.get("event_type") != EVENT_TYPE:
-        raise ValueError("Unsupported event type")
-
-    if type(payload.get("schema_version")) is not int:
-        raise ValueError("Invalid event schema version")
-
-    if payload["schema_version"] != 1:
+    if event["schema_version"] != 1:
         raise ValueError("Unsupported event schema version")
 
-    if payload.get("operation") != "video_initial":
-        raise ValueError("Unsupported ingestion operation")
+    if event.get("operation") != "video_initial":
+        raise ValueError("Unsupported operation")
 
-    if payload.get("storage_backend") != "hdfs":
+    if event.get("storage_backend") != "hdfs":
         raise ValueError("Unsupported storage backend")
 
-    # STEP 2: Validate the event identifier.
     try:
-        uuid.UUID(payload["event_id"])
+        uuid.UUID(event["event_id"])
     except (KeyError, ValueError, TypeError, AttributeError):
-        raise ValueError("Invalid event_id") from None
+        raise ValueError("Invalid event ID") from None
 
-    # STEP 3: Validate the HDFS storage reference.
-    storage_key = payload.get("storage_key")
-    batch_id = payload.get("batch_id")
-    channel_id = payload.get("channel_id")
+    storage_key = event.get("storage_key")
 
     if not isinstance(storage_key, str):
-        raise ValueError("Missing or invalid storage_key")
+        raise ValueError("Missing storage key")
 
     match = STORAGE_PATTERN.fullmatch(storage_key)
 
     if match is None:
-        raise ValueError("Unsupported HDFS storage key")
+        raise ValueError("Unsupported storage key")
 
-    path_channel_id, path_batch_id = match.groups()
+    path_channel, path_batch = match.groups()
 
-    if batch_id != path_batch_id:
-        raise ValueError("Event batch_id mismatch")
+    if event.get("channel_id") != path_channel:
+        raise ValueError("Channel ID mismatch")
 
-    if channel_id != path_channel_id:
-        raise ValueError("Event channel_id mismatch")
+    if event.get("batch_id") != path_batch:
+        raise ValueError("Batch ID mismatch")
 
-    # STEP 4: Validate expected batch size.
-    record_count = payload.get("record_count")
+    count = event.get("record_count")
 
-    if type(record_count) is not int or record_count < 1:
-        raise ValueError("Invalid record_count")
+    if type(count) is not int or count < 1:
+        raise ValueError("Invalid record count")
 
-    # STEP 5: Validate checksum field format.
-    # The checksum will be compared with the actual
-    # HDFS bytes in a later integrity-hardening step.
-    checksum = payload.get("checksum_sha256")
+    checksum = event.get("checksum_sha256")
 
-    if not isinstance(checksum, str):
-        raise ValueError("Missing checksum_sha256")
+    if (
+        not isinstance(checksum, str)
+        or SHA256_PATTERN.fullmatch(checksum) is None
+    ):
+        raise ValueError("Invalid checksum")
 
-    if SHA256_PATTERN.fullmatch(checksum) is None:
-        raise ValueError("Invalid checksum_sha256")
-
-    return payload
+    return event
 
 
-def run_spark_job(event):
-
+def create_consumer(group_id):
     """
-    Launch the existing incremental Spark job.
+    Create a consumer with explicit offset management.
 
-    Spark reads the referenced HDFS batch, validates it,
-    and performs the insert-only Iceberg merge.
+    The maximum polling interval exceeds the Spark job timeout.
+    Polling continues while Spark is running to service group
+    events; paused partitions should not deliver new records.
+    """
+    return Consumer({
+        "bootstrap.servers": BROKER,
+        "group.id": group_id,
+        "client.id": "youtube-silver-registry-consumer",
+        "auto.offset.reset": "earliest",
+        "enable.auto.commit": False,
+        "enable.auto.offset.store": False,
+        "max.poll.interval.ms": 1200000,
+    })
 
-    Raises an exception when processing fails.
+
+def register_and_claim(message, event):
+    """
+    Register the notification and acquire a processing lease.
+
+    Returns:
+        (claim, completed)
+
+    The registration and claim use separate transactions,
+    each committed before Spark processing starts.
     """
 
-    # STEP 1: Construct the Spark command as a list.
-    # shell=False avoids interpreting Kafka values as
-    # shell commands.
+    # STEP 1: Persist or verify the Kafka batch reference.
+    with get_connection() as conn:
+        registered = register_batch(
+            conn,
+            event,
+            message.topic(),
+            message.partition(),
+            message.offset(),
+        )
+
+    # STEP 2: Detect an already completed batch.
+    # For this initial integration, COMPLETED is treated
+    # as a durable successful-processing record.
+    if registered["status"] == "COMPLETED":
+        return None, True
+
+    # STEP 3: Acquire the processing lease.
+    with get_connection() as conn:
+        claim = claim_batch(
+            conn,
+            event["batch_id"],
+            lease_seconds=LEASE_SECONDS,
+        )
+
+    if claim is None:
+        # Another worker may hold an active lease.
+        # We must not acknowledge work we have not
+        # established as completed.
+        raise RuntimeError(
+            "Batch is currently unavailable for claiming"
+        )
+
+    return claim, False
+
+
+def heartbeat(batch_id, claim_token):
+    """
+    Renew the current PostgreSQL processing lease.
+
+    Every renewal uses a short independent transaction.
+    A rejected renewal indicates lost ownership.
+    """
+
+    with get_connection() as conn:
+        renewed = renew_claim(
+            conn,
+            batch_id,
+            claim_token,
+            lease_seconds=LEASE_SECONDS,
+        )
+
+    if renewed is None:
+        raise RuntimeError(
+            "Processing lease lost or expired"
+        )
+
+    print(
+        "Lease renewed:",
+        renewed["lease_expires_at"],
+        flush=True,
+    )
+
+
+def run_spark_with_heartbeat(consumer, event, claim_token):
+    """
+    Run Spark and maintain the PostgreSQL lease.
+
+    While Spark executes:
+        - Poll Kafka to service consumer-group events.
+        - Renew the PostgreSQL lease periodically.
+        - Enforce a maximum execution duration.
+
+    Raises an exception on Spark failure or lease loss.
+    """
+
     command = [
         SPARK_SUBMIT,
         "--master", "local[2]",
@@ -200,169 +272,289 @@ def run_spark_job(event):
         "--batch-id", event["batch_id"],
     ]
 
-    print("\n=== EXECUTING SPARK JOB ===", flush=True)
+    print("\n=== EXECUTING SPARK ===", flush=True)
     print("Batch ID:", event["batch_id"], flush=True)
-    print("Storage key:", event["storage_key"], flush=True)
 
-    # STEP 2: Execute Spark synchronously.
-    # check=True raises if the job exits unsuccessfully.
-    # The timeout bounds processing duration so that it
-    # remains below the Kafka maximum poll interval.
-    subprocess.run(
-        command,
-        check=True,
-        timeout=SPARK_TIMEOUT_SECONDS,
-        shell=False,
+    # STEP 1: Start Spark without blocking the consumer.
+    # No shell is used to interpret event fields.
+    process = subprocess.Popen(command, shell=False)
+
+    started = time.monotonic()
+    next_heartbeat = started + HEARTBEAT_SECONDS
+
+    try:
+        while process.poll() is None:
+
+            # STEP 2: Enforce the Spark execution timeout.
+            now = time.monotonic()
+
+            if now - started > SPARK_TIMEOUT_SECONDS:
+                raise TimeoutError("Spark job timed out")
+
+            # STEP 3: Service Kafka consumer-group events.
+            # Assigned partitions are paused before this
+            # function is called, so we do not intentionally
+            # fetch more work while the current batch runs.
+            polled = consumer.poll(0.1)
+
+            if polled is not None:
+                if polled.error():
+                    raise KafkaException(polled.error())
+
+                raise RuntimeError(
+                    "Unexpected Kafka message during processing"
+                )
+
+            # STEP 4: Extend the lease when necessary.
+            if now >= next_heartbeat:
+                heartbeat(
+                    event["batch_id"],
+                    claim_token,
+                )
+                next_heartbeat = (
+                    time.monotonic() + HEARTBEAT_SECONDS
+                )
+
+            time.sleep(0.5)
+
+        # STEP 5: Require a successful Spark exit code.
+        if process.returncode != 0:
+            raise subprocess.CalledProcessError(
+                process.returncode,
+                command,
+            )
+
+        # Confirm the lease is still active before completing.
+        heartbeat(event["batch_id"], claim_token)
+        print("SPARK JOB: PASSED", flush=True)
+
+    except BaseException:
+        # STEP 6: Stop the subprocess on timeout,
+        # lease loss, consumer failure or interruption.
+        #
+        # This requests process termination; Spark/Java
+        # child-process cleanup needs further hardening
+        # before enabling parallel workers.
+        if process.poll() is None:
+            process.terminate()
+
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+        raise
+
+
+def finish_processing(event, claim_token):
+    """
+    Persist successful batch completion to PostgreSQL.
+
+    The state change is allowed only if this worker
+    still owns an active processing lease.
+    """
+
+    with get_connection() as conn:
+        completed = mark_completed(
+            conn,
+            event["batch_id"],
+            claim_token,
+        )
+
+        if not completed:
+            raise RuntimeError(
+                "Cannot complete batch: ownership lost"
+            )
+
+    print("Processing registry: COMPLETED", flush=True)
+
+
+def record_failure(event, claim_token, error):
+    """
+    Try to record a failed Spark execution.
+
+    A stale owner cannot overwrite another worker's state.
+    Failure to record the error is logged but does not
+    authorize a Kafka offset commit.
+    """
+
+    try:
+        with get_connection() as conn:
+            changed = mark_failed(
+                conn,
+                event["batch_id"],
+                claim_token,
+                str(error),
+            )
+
+        if changed:
+            print("Processing registry: FAILED", flush=True)
+        else:
+            print(
+                "Failure not recorded: claim no longer owned",
+                flush=True,
+            )
+
+    except Exception as registry_error:
+        print(
+            "Could not persist failure:",
+            registry_error,
+            flush=True,
+        )
+
+
+def commit_offset(consumer, message):
+    """
+    Commit exactly the processed Kafka message's offset+1.
+
+    Synchronous commits allow us to verify the broker's
+    acknowledgement and per-partition status.
+    """
+
+    # STEP 1: Check the partition is still assigned.
+    assigned = {
+        (p.topic, p.partition)
+        for p in consumer.assignment()
+    }
+
+    identity = (message.topic(), message.partition())
+
+    if identity not in assigned:
+        raise RuntimeError(
+            "Consumer lost partition assignment"
+        )
+
+    # STEP 2: Commit only the processed message.
+    committed = consumer.commit(
+        message=message,
+        asynchronous=False,
     )
 
-    print("SPARK JOB: PASSED", flush=True)
+    # STEP 3: Verify the returned commit coordinates.
+    expected_offset = message.offset() + 1
 
+    matching = [
+        p for p in committed
+        if p.topic == message.topic()
+        and p.partition == message.partition()
+    ]
 
-def create_consumer(group_id):
-    """Create a Kafka consumer with manual offset commits."""
+    if (
+        len(matching) != 1
+        or matching[0].error is not None
+        or matching[0].offset != expected_offset
+    ):
+        raise RuntimeError(
+            f"Kafka commit not confirmed: {committed}"
+        )
 
-    return Consumer({
-        "bootstrap.servers": BOOTSTRAP_SERVERS,
-        "group.id": group_id,
-        "client.id": "youtube-silver-consumer",
-        "auto.offset.reset": "earliest",
+    print(
+        "Kafka offset committed:",
+        expected_offset,
+        flush=True,
+    )
 
-        # Never automatically acknowledge consumed events.
-        "enable.auto.commit": False,
-
-        # Also disable automatic local offset storage.
-        # We commit the exact processed message explicitly.
-        "enable.auto.offset.store": False,
-
-        # The Spark subprocess is bounded to 900 seconds.
-        # Allow more time before Kafka considers the
-        # consumer's polling behavior invalid.
-        "max.poll.interval.ms": MAX_POLL_INTERVAL_MS,
-    })
 
 
 def main():
     args = parse_args()
-
     consumer = create_consumer(args.group_id)
 
     try:
-        print("=== KAFKA -> SPARK -> ICEBERG ===", flush=True)
-        print("Kafka topic:", TOPIC, flush=True)
-        print("Consumer group:", args.group_id, flush=True)
+        print("=== REGISTRY-AWARE KAFKA CONSUMER ===")
+        print("Group:", args.group_id)
 
-        # STEP 1: Subscribe to the existing topic.
+        # STEP 1: Subscribe to the existing Bronze topic.
         consumer.subscribe([TOPIC])
-
-        # STEP 2: Poll until a message arrives or the
-        # configured deadline is reached.
-        import time
 
         deadline = time.monotonic() + args.poll_timeout
         message = None
 
+        # STEP 2: Wait for one Kafka message.
         while time.monotonic() < deadline:
-            remaining = deadline - time.monotonic()
-
-            message = consumer.poll(
-                max(0.0, min(1.0, remaining))
-            )
+            message = consumer.poll(1.0)
 
             if message is not None:
                 break
 
         if message is None:
-            print("No Kafka message received.")
+            print("No Kafka message available.")
             return
 
         if message.error():
             raise KafkaException(message.error())
-
-        print("\n=== KAFKA MESSAGE ===", flush=True)
-        print("Partition:", message.partition(), flush=True)
-        print("Offset:", message.offset(), flush=True)
-
-        # STEP 3: Decode JSON and validate the envelope.
         if message.value() is None:
-            raise ValueError("Kafka message has no payload")
+            raise ValueError("Kafka message payload is empty")
 
-        event = json.loads(
-            message.value().decode("utf-8")
+        # STEP 3: Decode and validate the event.
+        event = validate_event(
+            json.loads(message.value().decode("utf-8"))
         )
 
-        event = validate_event(event)
+        print("Partition:", message.partition())
+        print("Offset:", message.offset())
+        print("Event ID:", event["event_id"])
+        print("Event validation: PASSED")
 
-        print("Event ID:", event["event_id"], flush=True)
-        print("Event validation: PASSED", flush=True)
-
-        # STEP 4: Run Spark and wait for the job to finish.
-        # Any Spark failure propagates as an exception.
-        # The Kafka offset remains uncommitted.
-        run_spark_job(event)
-
-        if args.fail_after_spark_before_commit:
-            print(
-                "\nSIMULATED FAILURE: "
-                "Spark succeeded, Kafka offset not committed.",
-                flush=True,
-            )
-
-            raise RuntimeError(
-                "Injected failure before Kafka offset commit"
-            )
-
-        # STEP 5: Commit the processed message offset+1.
-        # This operation executes only after Spark succeeds.
-        print(
-            "\nCommitting Kafka offset...",
-            flush=True,
+        # STEP 4: Register the event and acquire a claim.
+        claim, already_completed = register_and_claim(
+            message,
+            event,
         )
 
-        committed = consumer.commit(
-            message=message,
-            asynchronous=False,
-        )
+        if already_completed:
+            print("Batch previously COMPLETED")
 
-        # STEP 6: Verify the broker accepted the commit.
-        if not committed:
-            raise RuntimeError(
-                "Kafka returned no committed offsets"
-            )
+            # This acknowledges a known completed event.
+            # Iceberg reconciliation is still planned.
+            commit_offset(consumer, message)
+            print("REGISTRY CONSUMER: PASSED")
+            return
 
-        expected_offset = message.offset() + 1
+        print("Claim acquired:", claim["claim_token"])
 
-        matching = [
-            partition
-            for partition in committed
-            if (
-                partition.topic == message.topic()
-                and partition.partition == message.partition()
-            )
-        ]
-
-        if (
-            len(matching) != 1
-            or matching[0].error is not None
-            or matching[0].offset != expected_offset
+        # STEP 5: Pause fetching while Spark processes.
+        # Ensure the message partition is still assigned.
+        assigned = consumer.assignment()
+        if not any(
+            part.topic == message.topic()
+            and part.partition == message.partition()
+            for part in assigned
         ):
-            raise RuntimeError(
-                f"Kafka offset commit not confirmed: {committed}"
+            raise RuntimeError("Kafka assignment lost before Spark")
+        consumer.pause(assigned)
+
+        # STEP 6: Run Spark and record completion.
+        try:
+            run_spark_with_heartbeat(
+                consumer,
+                event,
+                claim["claim_token"],
             )
 
-        print(
-            "Kafka offset committed:",
-            expected_offset,
-            flush=True,
-        )
+            finish_processing(
+                event,
+                claim["claim_token"],
+            )
 
-        print(
-            "\nKAFKA -> SPARK -> ICEBERG: PASSED",
-            flush=True,
-        )
+        except BaseException as error:
+            record_failure(
+                event,
+                claim["claim_token"],
+                error,
+            )
+            raise
+
+        # STEP 7: Acknowledge Kafka only after PostgreSQL
+        # has durably recorded successful processing.
+        commit_offset(consumer, message)
+
+        print("\nREGISTRY CONSUMER: PASSED")
 
     finally:
-        # STEP 7: Close without implicitly acknowledging
-        # unprocessed records; auto commits are disabled.
+        # STEP 8: Close the one-shot consumer.
+        # Automatic offset commits are disabled.
         consumer.close()
 
 
