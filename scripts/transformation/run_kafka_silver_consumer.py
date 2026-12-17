@@ -385,7 +385,7 @@ def record_failure(event, claim_token, error):
                 conn,
                 event["batch_id"],
                 claim_token,
-                str(error),
+                f"{type(error).__name__}: {error!r}",
             )
 
         if changed:

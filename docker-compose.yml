@@ -51,6 +51,26 @@ services:
     networks:
       - youtube-network
 
+  # YouTube Intelligence Dashboard
+  dashboard:
+    build:
+      context: ./dashboard
+      dockerfile: Dockerfile
+
+    container_name: youtube-dashboard
+    restart: unless-stopped
+
+    environment:
+      SPARK_THRIFT_HOST: youtube-spark
+      SPARK_THRIFT_PORT: "10000"
+      SPARK_THRIFT_USER: spark
+
+    ports:
+      - "127.0.0.1:8503:8501"
+
+    networks:
+      - youtube-network
+
 networks:
   youtube-network:
     driver: bridge

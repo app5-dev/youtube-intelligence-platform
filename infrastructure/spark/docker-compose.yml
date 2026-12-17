@@ -77,6 +77,7 @@ services:
 
       # Executable Spark data pipelines.
       - ../../scripts/transformation:/opt/spark/work:ro
+      - ../../scripts/gold:/opt/spark/gold:ro
 
     networks:
       - hdfs_network
@@ -101,3 +102,4 @@ networks:
     # This is also the network used by PostgreSQL.
     external: true
     name: youtube-intelligence-platform_youtube-network
+

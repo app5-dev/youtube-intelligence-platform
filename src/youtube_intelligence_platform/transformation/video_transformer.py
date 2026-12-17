@@ -2,6 +2,36 @@
 from pyspark.sql import DataFrame
 from pyspark.sql import functions as F
 
+from pyspark.sql.types import StructType
+
+
+def optional_nested_col(df, column_path, data_type):
+   
+    # Start with the full DataFrame schema.
+    current_type = df.schema
+
+    # Check every component of the nested field path.
+    for field_name in column_path.split("."):
+        if not isinstance(current_type, StructType):
+            return F.lit(None).cast(data_type)
+
+        field = next(
+            (item for item in current_type.fields
+             if item.name == field_name),
+            None,
+        )
+
+        if field is None:
+            # The field is absent from the inferred schema.
+            # Return NULL instead of referencing a nonexistent field.
+            return F.lit(None).cast(data_type)
+
+        current_type = field.dataType
+
+    # The complete path exists, so return the real column.
+    return F.col(column_path).cast(data_type)
+
+
 
 def transform_bronze_videos(batches: DataFrame) -> DataFrame:
     """
@@ -28,7 +58,11 @@ def transform_bronze_videos(batches: DataFrame) -> DataFrame:
             F.col("video.snippet.publishedAt")
         ).alias("published_at"),
         F.col("video.snippet.categoryId").alias("category_id"),
-        F.col("video.snippet.tags").alias("tags"),
+        optional_nested_col(
+            videos,
+            "video.snippet.tags",
+            "array<string>",
+        ).alias("tags"),
         F.col("video.contentDetails.duration").alias(
             "duration_iso8601"
         ),

@@ -195,6 +195,7 @@ def process_one(producer):
     try:
         ALLOWED_TOPICS = {
             "youtube.bronze.video-batches.v1",
+            "youtube.bronze.comment-batches.v1",
         }
 
         if topic not in ALLOWED_TOPICS:

@@ -1,26 +1,4 @@
 
-"""
-Apache Iceberg Silver Writer.
-
-Purpose:
-    Persist validated YouTube video records into an
-    Apache Iceberg table stored in HDFS.
-
-Table:
-    lakehouse.silver.videos
-
-Write strategy:
-    INSERT ONLY when video_id does not already exist.
-
-Guarantees within a single-writer execution:
-    - Replaying the same input does not duplicate rows.
-    - Existing video records are not overwritten.
-    - Data is committed through Iceberg transactions.
-
-Important:
-    This initial implementation does not update existing
-    YouTube statistics. That requires a separate policy.
-"""
 
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
@@ -31,12 +9,7 @@ SILVER_NAMESPACE = "lakehouse.silver"
 
 
 def ensure_silver_table(spark: SparkSession) -> None:
-    """
-    Create the Iceberg namespace and video table
-    if they do not already exist.
-
-    Existing tables and records are preserved.
-    """
+  
 
     # STEP 1: Create the logical Silver namespace.
     spark.sql(

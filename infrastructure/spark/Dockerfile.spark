@@ -15,6 +15,7 @@ RUN python3 -m pip install --no-cache-dir \
     "psycopg[binary]==3.2.13" \
     "python-dotenv==1.0.1"
 
+    
 # Restore the Spark runtime identity.
 # This avoids running Spark jobs as root.
 USER spark

@@ -126,7 +126,11 @@ class YouTubeClient:
         )
 
         return response.get("items", [])
+    @staticmethod
+    def _validate_page_size(max_results):
+        """Validate the 1–100 limit supported by YouTube comment endpoints.
 
+<<<<<<< HEAD
     def _pages(self, endpoint, **params):
         seen = set()
         while True:
@@ -149,5 +153,100 @@ class YouTubeClient:
     def comment_replies(self, parent_id):
         return self._pages("comments", parentId=parent_id)
 
+=======
+        Reject booleans too: ``True`` is an ``int`` in Python but should not
+        accidentally become the page size sent to the YouTube API.
+        """
+        if (
+            isinstance(max_results, bool)
+            or not isinstance(max_results, int)
+            or not 1 <= max_results <= 100
+        ):
+            raise ValueError("max_results must be an integer between 1 and 100")
+
+    def get_comment_threads_page(
+        self,
+        video_id,
+        page_token=None,
+        max_results=100,
+        order="time",
+    ):
+        """Fetch one page of top-level comment threads for a video.
+
+        This method deliberately fetches only one page: a future ingestion
+        worker must persist its Bronze batch and pagination checkpoint BEFORE
+        requesting the next page. This prevents an interrupted backfill from
+        losing its place after reading hundreds of API pages.
+
+        A thread's topLevelComment holds the top-level text. The optional
+        ``replies`` field on a thread is NOT a guarantee of all replies;
+        call ``get_comment_replies_page`` for complete reply pagination.
+
+        Return the raw API response, including ``items`` and ``nextPageToken``.
+        Raises the existing ``get_json`` RuntimeError on API errors, including
+        comments-disabled or quota errors, without marking ingestion done.
+        """
+        if not isinstance(video_id, str) or not video_id.strip():
+            raise ValueError("video_id must be a non-empty string")
+
+        self._validate_page_size(max_results)
+
+        if order not in ("time", "relevance"):
+            raise ValueError("order must be 'time' or 'relevance'")
+
+        if page_token is not None and (
+            not isinstance(page_token, str) or not page_token.strip()
+        ):
+            raise ValueError("page_token must be a non-empty string or None")
+
+        params = {
+            "part": "snippet",
+            "videoId": video_id,
+            "maxResults": max_results,
+            "order": order,
+            "textFormat": "plainText",
+        }
+        if page_token is not None:
+            params["pageToken"] = page_token
+
+        return self.get_json("commentThreads", params)
+
+    def get_comment_replies_page(
+        self,
+        parent_comment_id,
+        page_token=None,
+        max_results=100,
+    ):
+        """Fetch one page of replies for a top-level comment.
+
+        YouTube's ``commentThreads.list`` response may contain only a subset
+        of replies. ``comments.list(parentId=...)`` is the dedicated endpoint
+        for paginating all accessible replies. Return the raw page so a future
+        worker can checkpoint after persisting its data.
+        """
+        if (
+            not isinstance(parent_comment_id, str)
+            or not parent_comment_id.strip()
+        ):
+            raise ValueError("parent_comment_id must be a non-empty string")
+
+        self._validate_page_size(max_results)
+
+        if page_token is not None and (
+            not isinstance(page_token, str) or not page_token.strip()
+        ):
+            raise ValueError("page_token must be a non-empty string or None")
+
+        params = {
+            "part": "snippet",
+            "parentId": parent_comment_id,
+            "maxResults": max_results,
+            "textFormat": "plainText",
+        }
+        if page_token is not None:
+            params["pageToken"] = page_token
+
+        return self.get_json("comments", params)
+>>>>>>> 02faa7a (dashboard and golden layer)
     def close(self):
         self.session.close()
