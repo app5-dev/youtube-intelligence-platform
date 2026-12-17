@@ -237,6 +237,202 @@ def data_table(df: pd.DataFrame, *, height: int = 390) -> None:
     st.dataframe(df, use_container_width=True, hide_index=True, height=height)
 
 
+
+# NLP integration is intentionally read-only and schema-aware: the colleague's
+# inference job must write predictions before any sentiment KPIs can be shown.
+SENTIMENT_SCHEMAS = ("lakehouse.silver", "lakehouse.gold")
+SENTIMENT_LABEL_FIELDS = ("sentiment_label", "predicted_sentiment", "predicted_label", "sentiment", "prediction_label", "label", "prediction")
+SENTIMENT_CONFIDENCE_FIELDS = ("confidence_score", "confidence", "prediction_confidence", "score", "probability")
+SENTIMENT_MODEL_FIELDS = ("model_version", "model_name", "model_id")
+SENTIMENT_TIME_FIELDS = ("predicted_at", "prediction_timestamp", "inference_timestamp", "inference_at", "processed_at", "created_at")
+
+
+def first_column(columns: list[str], candidates: tuple[str, ...]) -> str | None:
+    """Find a model-dependent field without guessing what its values mean."""
+    return next((c for c in candidates if c in columns), None)
+
+
+@st.cache_data(ttl=90, show_spinner=False)
+def locate_sentiment_table() -> tuple[str | None, dict[str, str], list[str]]:
+    """Discover a read-only Iceberg table with comment IDs and predictions.
+
+    Look only in the known lakehouse namespaces, prioritizing descriptive
+    prediction tables. The function does not imply that inference has run.
+    """
+    candidates = []
+    inspected = []
+    for schema in SENTIMENT_SCHEMAS:
+        try:
+            names = query(f"SHOW TABLES IN {schema}")
+        except Exception as exc:
+            inspected.append(f"{schema}: unavailable ({str(exc)[:140]})")
+            continue
+        if "tableName" not in names.columns:
+            inspected.append(f"{schema}: SHOW TABLES returned unexpected columns: {list(names.columns)}")
+            continue
+        for name in names["tableName"].dropna().astype(str):
+            if any(key in name.lower() for key in ("sentiment", "prediction", "inference")):
+                candidates.append((schema, name))
+    # Prefer explicit prediction tables; allow other identified sentiment stores.
+    candidates.sort(key=lambda x: ("prediction" not in x[1].lower(), "sentiment" not in x[1].lower()))
+    for schema, table in candidates:
+        # Only identifier characters from catalog metadata are allowed here.
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", table):
+            continue
+        full_name = f"{schema}.{table}"
+        try:
+            columns = [str(c).lower() for c in query(f"SELECT * FROM {full_name} LIMIT 0").columns]
+        except Exception as exc:
+            inspected.append(f"{full_name}: unreadable ({str(exc)[:140]})")
+            continue
+        label = first_column(columns, SENTIMENT_LABEL_FIELDS)
+        if "comment_id" in columns and label:
+            fields = {"comment_id": "comment_id", "label": label}
+            for key, choices in (("confidence", SENTIMENT_CONFIDENCE_FIELDS), ("model", SENTIMENT_MODEL_FIELDS), ("timestamp", SENTIMENT_TIME_FIELDS)):
+                col = first_column(columns, choices)
+                if col:
+                    fields[key] = col
+            if "video_id" in columns:
+                fields["video_id"] = "video_id"
+            return full_name, fields, inspected
+        inspected.append(f"{full_name}: no comment_id / sentiment label pair; columns={columns}")
+    return None, {}, inspected
+
+
+@st.cache_data(ttl=90, show_spinner=False)
+def sentiment_records(table: str, fields: dict[str, str], limit: int = 20000) -> pd.DataFrame:
+    """Read an explicitly bounded real prediction sample, no fabricated data."""
+    selected = [f"{fields['comment_id']} AS comment_id", f"{fields['label']} AS sentiment_raw"]
+    for key, alias in (("confidence", "confidence_raw"), ("model", "model_version"), ("timestamp", "predicted_at"), ("video_id", "source_video_id")):
+        if key in fields:
+            selected.append(f"{fields[key]} AS {alias}")
+    return query(f"SELECT {', '.join(selected)} FROM {table} LIMIT {int(limit)}")
+
+
+def normalize_sentiment(value: object) -> str:
+    """Keep unfamiliar labels visible instead of guessing numeric mappings."""
+    if value is None or pd.isna(value):
+        return "Unlabeled"
+    raw = str(value).strip()
+    key = raw.lower()
+    known = {"positive": "Positive", "positif": "Positive", "pos": "Positive", "negative": "Negative", "negatif": "Negative", "négatif": "Negative", "neg": "Negative", "neutral": "Neutral", "neutre": "Neutral", "neu": "Neutral"}
+    return known.get(key, raw if raw else "Unlabeled")
+
+
+def display_sentiment_page(videos: pd.DataFrame, selected_channel: str, period: str, date_dimension: str, date_selection: object, today: date) -> None:
+    """Join real inferred labels to Silver comments and render NLP analytics."""
+    hero("Sentiment intelligence", "Understand audience opinion across ingested YouTube comments, grounded in real model predictions.", "NLP ANALYTICS")
+    table, fields, inspected = locate_sentiment_table()
+    if not table:
+        st.markdown('<div class="empty"><div style="font-size:2rem;margin-bottom:6px">◈</div><b>No Iceberg sentiment prediction table detected</b><br><span style="color:#9999b5">The inference script must run and persist comment-level results before sentiment analytics can be displayed.</span></div>', unsafe_allow_html=True)
+        st.markdown('<div class="section-cap">Available ingestion baseline</div>', unsafe_allow_html=True)
+        kpi("Top-level comments ingested", fmt(total(videos, "ingested_top_level_comments"), False), "☷", "Available in Silver before sentiment inference", PURPLE)
+        with st.expander("Diagnostics / expected input contract"):
+            st.code("""lakehouse.silver.<sentiment_prediction_table>
+comment_id STRING
+sentiment_label STRING  -- or predicted_label / sentiment / prediction
+confidence DOUBLE     -- optional
+model_version STRING  -- optional
+predicted_at TIMESTAMP -- optional""")
+            st.write("Discovered tables and checks:", inspected or "No sentiment-like table names found in Silver / Gold.")
+            st.caption("A local Python inference file does not mean predictions were written to Iceberg.")
+        return
+    st.markdown(f'<div class="filter-summary"><strong>Prediction source:</strong> {escape(table)} &nbsp;·&nbsp; <strong>Join key:</strong> comment_id</div>', unsafe_allow_html=True)
+    try:
+        preds = sentiment_records(table, fields)
+        comments = query("SELECT comment_id, video_id, channel_id, text_original, published_at, ingested_at FROM lakehouse.silver.comments LIMIT 20000")
+    except Exception as exc:
+        st.error(f"Unable to read prediction/comment data: {str(exc)[:600]}")
+        return
+    if preds.empty:
+        st.info("The prediction table exists but contains no predictions yet. Execute the NLP inference pipeline before refreshing.")
+        return
+    # Retain one prediction per comment and model version, prioritizing the newest timestamp.
+    preds["comment_id"] = preds["comment_id"].astype("string")
+    preds = preds.dropna(subset=["comment_id"])
+    if "model_version" not in preds:
+        preds["model_version"] = "Version not recorded"
+    preds["model_version"] = preds["model_version"].fillna("Version not recorded").astype(str)
+    versions = sorted(preds["model_version"].unique().tolist())
+    model_choice = st.selectbox("Model version", versions, help="Selecting one model avoids counting the same comment twice across model versions.")
+    preds = preds.loc[preds["model_version"] == model_choice].copy()
+    if "predicted_at" in preds:
+        preds["predicted_at"] = pd.to_datetime(preds["predicted_at"], errors="coerce", utc=True)
+        preds = preds.sort_values("predicted_at", na_position="first")
+    preds = preds.drop_duplicates(subset=["comment_id"], keep="last")
+    preds["sentiment"] = preds["sentiment_raw"].map(normalize_sentiment)
+    if "confidence_raw" in preds:
+        # Scalar confidence only; vector probability data is not silently converted.
+        preds["confidence_numeric"] = pd.to_numeric(preds["confidence_raw"], errors="coerce")
+    comments["comment_id"] = comments["comment_id"].astype("string")
+    comments = comments.drop_duplicates(subset=["comment_id"])
+    joined = comments.merge(preds, on="comment_id", how="left", validate="one_to_one", indicator=True)
+    if not videos.empty:
+        allowed = set(videos["video_id"].dropna().astype(str))
+        joined = joined.loc[joined["video_id"].astype(str).isin(allowed)].copy()
+    else:
+        joined = joined.iloc[0:0].copy()
+    # The page's dates refer to comments, not to the videos' publication timestamps.
+    if period != "All time":
+        field = "published_at" if date_dimension == "Publication date" else "ingested_at"
+        dt = pd.to_datetime(joined[field], errors="coerce", utc=True)
+        if period == "Custom" and isinstance(date_selection, (tuple, list)) and len(date_selection) == 2:
+            start, end = date_selection
+        elif period != "Custom":
+            days = {"Last 7 days": 7, "Last 30 days": 30, "Last 90 days": 90, "Last 12 months": 365}[period]
+            start, end = today - timedelta(days=days), today
+        else:
+            st.info("Select both dates to filter sentiment.")
+            return
+        start_ts = pd.Timestamp(start, tz="UTC")
+        end_exclusive = pd.Timestamp(end + timedelta(days=1), tz="UTC")
+        joined = joined.loc[dt.ge(start_ts) & dt.lt(end_exclusive)].copy()
+    if joined.empty:
+        st.info("No ingested comments match the current channel/date selection. Expand the time range or choose All time.")
+        return
+    joined["predicted"] = joined["_merge"].eq("both") & joined["sentiment"].notna() & joined["sentiment"].ne("Unlabeled")
+    classified = joined.loc[joined["predicted"]].copy()
+    count = len(joined)
+    classified_count = len(classified)
+    coverage = 100.0 * classified_count / count if count else None
+    distribution = classified["sentiment"].value_counts().rename_axis("sentiment").reset_index(name="comments")
+    positive = int((classified["sentiment"] == "Positive").sum())
+    negative = int((classified["sentiment"] == "Negative").sum())
+    neutral = int((classified["sentiment"] == "Neutral").sum())
+    for col, details in zip(st.columns(4), [
+        ("Predicted comments", fmt(classified_count, False), "◈", "Comments with a model label", PURPLE),
+        ("Sentiment coverage", f"{coverage:.1f}%" if coverage is not None else "N/A", "◎", f"{classified_count} of {count} ingested comments", CYAN),
+        ("Positive", fmt(positive, False), "♡", "Labeled positive", "#50D6AC"),
+        ("Negative", fmt(negative, False), "!", "Labeled negative", PINK),
+    ]):
+        with col:
+            kpi(*details)
+    st.caption(f"Neutral: {neutral} · Selected model: {model_choice} · Scope: ingested top-level comments. Labels are model predictions, not verified ground truth.")
+    if classified.empty:
+        st.warning("Prediction records exist, but none match the ingested comments in this selection. Verify comment_id and the inference input source.")
+        return
+    left, right = st.columns([1.0, 1.0], gap="large")
+    with left:
+        section("Sentiment distribution", "Actual model labels; unfamiliar numeric labels are shown unchanged")
+        bar_chart(distribution, "sentiment", "comments", height=300, horizontal=False, color=PURPLE)
+    with right:
+        section("Model metadata", "Observability of the current inference output")
+        st.markdown(f'<div class="stat-row"><span>Model version</span><strong>{escape(model_choice)}</strong></div>', unsafe_allow_html=True)
+        st.markdown(f'<div class="stat-row"><span>Unpredicted comments</span><strong>{count-classified_count}</strong></div>', unsafe_allow_html=True)
+        if "confidence_numeric" in classified and classified["confidence_numeric"].notna().any():
+            st.markdown(f'<div class="stat-row"><span>Average raw confidence</span><strong>{classified["confidence_numeric"].mean():.3f}</strong></div>', unsafe_allow_html=True)
+        else:
+            st.caption("Confidence scores are not available as scalar values in this model output.")
+    st.markdown('<div class="section-cap">Predictions explorer</div>', unsafe_allow_html=True)
+    choices = ["All labels"] + sorted(classified["sentiment"].unique().tolist())
+    chosen_label = st.selectbox("Sentiment filter", choices)
+    display = classified if chosen_label == "All labels" else classified.loc[classified["sentiment"] == chosen_label]
+    columns = [c for c in ("comment_id", "video_id", "text_original", "sentiment", "confidence_numeric", "model_version", "predicted_at") if c in display]
+    data_table(display[columns], height=360)
+    st.download_button("↓ Export sentiment predictions CSV", display[columns].to_csv(index=False).encode("utf-8"), file_name="youtube_sentiment_predictions.csv", mime="text/csv")
+    if len(preds) >= 20000 or len(comments) >= 20000:
+        st.warning("Results are capped at 20,000 rows per table. Add server-side pagination for larger datasets.")
+
 # Sidebar: global controls apply to the analytics pages (not to platform health).
 with st.sidebar:
     st.markdown('<div class="brand"><div class="brand-logo">▶</div><div><strong>YouTube Intelligence</strong><small>ANALYTICS PLATFORM</small></div></div>', unsafe_allow_html=True)
@@ -483,10 +679,7 @@ elif page == "Platform Health":
     st.warning("Not monitored yet: Kafka consumer lag, PostgreSQL job failures, HDFS capacity, and Spark executor health. Historical Iceberg records cannot prove these services are currently healthy.")
 
 elif page == "Sentiment Intelligence":
-    hero("Sentiment intelligence", "A future home for NLP classification, confidence and model version insights.", "NLP ANALYTICS")
-    st.markdown('<div class="empty"><div style="font-size:2rem;margin-bottom:6px">◈</div><b>Sentiment inference not connected</b><br><span style="color:#9999b5">The NLP model and prediction table will be integrated here. No artificial scores are displayed.</span></div>', unsafe_allow_html=True)
-    st.markdown('<div class="section-cap">Available ingestion baseline</div>', unsafe_allow_html=True)
-    kpi("Top-level comments ingested", fmt(total(videos, "ingested_top_level_comments"), False), "☷", "Available in Silver before sentiment inference", PURPLE)
+    display_sentiment_page(videos, selected_channel, period, date_dimension, date_selection, today)
 
 elif page == "Data Explorer":
     hero("Data explorer", "Browse, validate and export analytical records from the lakehouse without modifying the data.", "GOLD CATALOG")
@@ -502,3 +695,4 @@ elif page == "Data Explorer":
     st.download_button("↓  Export as CSV", table_data.to_csv(index=False).encode("utf-8"), file_name="youtube_gold_export.csv", mime="text/csv")
 
 st.markdown('<div class="section-line"></div><div class="meta-row">YOUTUBE INTELLIGENCE  ·  APACHE ICEBERG / HDFS  ·  SPARK SQL  ·  REAL DATA ONLY</div>', unsafe_allow_html=True)
+
