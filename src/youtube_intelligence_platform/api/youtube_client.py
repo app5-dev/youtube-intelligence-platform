@@ -14,6 +14,10 @@ from urllib3.util.retry import Retry
 BASE_URL = "https://www.googleapis.com/youtube/v3"
 
 
+class CommentsDisabled(RuntimeError):
+    """YouTube explicitly disabled comments on this video."""
+
+
 class YouTubeClient:
     def __init__(self, api_key=None):
         load_dotenv()
@@ -42,14 +46,17 @@ class YouTubeClient:
 
 
     def get_json(self, endpoint, params):
-        response = self.session.get(
-            f"{BASE_URL}/{endpoint}",
-            params={
-                **params,
-                "key": self.api_key,
-            },
-            timeout=30,
-        )
+        try:
+            response = self.session.get(
+                f"{BASE_URL}/{endpoint}",
+                params={**params, "key": self.api_key},
+                timeout=30,
+            )
+        except requests.RequestException as exc:
+            # The request URL can contain the API key.
+            raise RuntimeError(
+                f"YouTube {endpoint} failed: {type(exc).__name__}"
+            ) from None
 
         if not response.ok:
             try:
@@ -63,6 +70,8 @@ class YouTubeClient:
                 message = "Non-JSON API error"
                 reasons = []
 
+            if response.status_code == 403 and "commentsDisabled" in reasons:
+                raise CommentsDisabled("Comments are disabled")
             raise RuntimeError(
                 f"YouTube API request failed: "
                 f"HTTP {response.status_code}, "
@@ -117,6 +126,28 @@ class YouTubeClient:
         )
 
         return response.get("items", [])
+
+    def _pages(self, endpoint, **params):
+        seen = set()
+        while True:
+            page = self.get_json(endpoint, {
+                "part": "snippet", "textFormat": "plainText",
+                "maxResults": 100, **params,
+            })
+            yield page["items"]
+            token = page.get("nextPageToken")
+            if not token:
+                return
+            if token in seen:
+                raise RuntimeError(f"Repeated page token for {endpoint}")
+            seen.add(token)
+            params["pageToken"] = token
+
+    def comment_threads(self, video_id):
+        return self._pages("commentThreads", videoId=video_id, order="time")
+
+    def comment_replies(self, parent_id):
+        return self._pages("comments", parentId=parent_id)
 
     def close(self):
         self.session.close()

@@ -303,6 +303,27 @@ class HDFSBronzeStorage:
             indent=2,
         ).encode("utf-8")
 
+        self._publish(destination, content)
+        return self._result(batch_id, storage_key, content, len(videos))
+
+    def save_comments(self, video_id, comments):
+        """Publish one immutable page. Edits produce a new content hash."""
+        if not comments or not re.fullmatch(r"[A-Za-z0-9_-]+", video_id):
+            raise ValueError("Expected a nonempty page and a valid video ID")
+        content = json.dumps(
+            {"video_id": video_id, "comments": comments},
+            sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+        ).encode("utf-8")
+        batch_id = self._checksum(content)
+        key = f"comments/video_id={video_id}/batch_{batch_id}.json"
+        destination = f"{self.hdfs_root}/{key}"
+        if not self._exists(destination):
+            self._publish(destination, content)
+        elif self._checksum(self._read(destination)) != batch_id:
+            raise ValueError("Corrupt comment batch")
+        return self._result(batch_id, key, content, len(comments))
+
+    def _publish(self, destination, content):
         checksum = self._checksum(content)
 
         directory = destination.rsplit("/", 1)[0]
@@ -344,10 +365,3 @@ class HDFSBronzeStorage:
                 self._delete(staging)
 
         print(f"HDFS batch saved: {destination}")
-
-        return self._result(
-            batch_id,
-            storage_key,
-            content,
-            len(videos),
-        )

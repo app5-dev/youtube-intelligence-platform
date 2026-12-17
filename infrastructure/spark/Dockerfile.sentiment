@@ -1,0 +1,16 @@
+FROM spark:3.5.9-scala2.12-java17-python3-ubuntu
+
+USER root
+# Ship the same Iceberg runtime used by the existing video consumer.
+ADD --checksum=sha256:8dd8c90e54ed1a20f2461309d047a255ee56382eb7c0a46162b27a4936fd86dc --chmod=644 \
+    https://repo.maven.apache.org/maven2/org/apache/iceberg/iceberg-spark-runtime-3.5_2.12/1.12.0/iceberg-spark-runtime-3.5_2.12-1.12.0.jar \
+    /opt/spark/jars/iceberg-spark-runtime.jar
+
+# Keep the larger CPU inference dependencies out of the video/Kafka image.
+RUN python3 -m pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu "torch==2.8.0+cpu"
+RUN python3 -m pip install --no-cache-dir \
+    "numpy==1.26.4" "pandas==2.2.3" "pyarrow==17.0.0" \
+    "transformers==4.57.3" "sentencepiece==0.2.1"
+ENV HF_HOME=/opt/spark/hf-cache TOKENIZERS_PARALLELISM=false
+RUN mkdir -p "$HF_HOME" && chown spark "$HF_HOME"
+USER spark

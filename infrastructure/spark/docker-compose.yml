@@ -2,6 +2,32 @@
 name: youtube-spark
 
 services:
+  sentiment:
+    profiles: ["sentiment"]
+    build:
+      context: .
+      dockerfile: Dockerfile.sentiment
+    image: youtube-sentiment:dev
+    environment:
+      SPARK_LOCAL_IP: 127.0.0.1
+      PYTHONPATH: /opt/spark/src:/opt/spark/work
+      PYSPARK_PYTHON: python3
+      HDFS_URI: hdfs://namenode:8020
+    entrypoint:
+      - /opt/spark/bin/spark-submit
+      - --master
+      - local[1]
+      - --conf
+      - spark.sql.shuffle.partitions=8
+      - /opt/spark/work/run_comment_sentiment.py
+    volumes:
+      - ../../src:/opt/spark/src:ro
+      - ../../scripts/transformation:/opt/spark/work:ro
+      - ../../test/scripts/spark:/opt/spark/tests:ro
+      - sentiment_cache:/opt/spark/hf-cache
+    networks:
+      - hdfs_network
+
   spark:
     # Build the project-specific Spark runtime with Kafka support.
     build:
@@ -61,6 +87,9 @@ services:
       - "127.0.0.1:4040:4040"
 
     restart: unless-stopped
+
+volumes:
+  sentiment_cache:
 
 networks:
   hdfs_network:
