@@ -1,302 +1,504 @@
-"""YouTube Intelligence dashboard: Nimbus-inspired, backed by live Iceberg Gold SQL.
+"""Nimbus-inspired YouTube Intelligence dashboard backed by real Iceberg Gold tables.
 
-Run with `streamlit run app.py`. Configure Spark Thrift Server using environment
-variables documented in README.md. No fabricated metrics or synthetic records.
+The application intentionally performs only read-only Spark SQL queries. Health
+statuses are not inferred from the existence of historical records.
 """
 from __future__ import annotations
 
+import html
 import os
-from datetime import date, timedelta
+import re
+from datetime import date, datetime, timedelta, timezone
 
 import altair as alt
 import pandas as pd
 import streamlit as st
 from pyhive import hive
 
-st.set_page_config(page_title="YouTube Intelligence | Analytics", page_icon="▶️", layout="wide", initial_sidebar_state="expanded")
+st.set_page_config(
+    page_title="YouTube Intelligence | Analytics",
+    page_icon="▶",
+    layout="wide",
+    initial_sidebar_state="expanded",
+    menu_items={"About": "YouTube Intelligence · Real-data Iceberg Gold analytics"},
+)
 
-PRIMARY = "#776BEB"
-SECONDARY = "#35C4AE"
-RED = "#EF5964"
-
-st.markdown("""
-<style>
-@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&display=swap');
-html,body,[class*="css"],button,input {font-family:'DM Sans',sans-serif;}
-.block-container {padding-top:1.8rem;padding-bottom:3rem;max-width:1540px;}
-[data-testid="stSidebar"] {border-right:1px solid rgba(150,150,170,.14);}
-[data-testid="stMetric"] {border:1px solid rgba(150,150,170,.20);border-radius:16px;padding:16px 20px;background:rgba(125,115,185,.055);}
-[data-testid="stMetricLabel"] {font-size:.84rem;}
-[data-testid="stMetricValue"] {font-weight:750;letter-spacing:-.04em;}
-.dashboard-eyebrow {font-size:.72rem;letter-spacing:.13em;text-transform:uppercase;color:#9A91C6;font-weight:800;}
-.header-sub {color:#888A9B;font-size:.91rem;margin-top:-7px;margin-bottom:1.3rem;}
-.section-eyebrow {margin:1.4rem 0 .5rem;color:#8d8f9e;font-weight:700;font-size:.79rem;letter-spacing:.07em;text-transform:uppercase;}
-[data-testid="stDataFrame"] {border-radius:12px;overflow:hidden;}
-</style>
-""", unsafe_allow_html=True)
-
+PURPLE = "#9181FF"
+PURPLE_BRIGHT = "#A99DFF"
+CYAN = "#47D7CE"
+PINK = "#FE6F93"
+TEXT = "#F3F3FA"
+MUTED = "#9294AB"
+BG = "#0C0D18"
+GRID = "#292B42"
 TABLES = {
     "video": "lakehouse.gold.video_metrics",
     "channel": "lakehouse.gold.channel_metrics",
     "monthly": "lakehouse.gold.channel_monthly_metrics",
 }
+NAV = ["Overview", "Video Analytics", "Channel Analytics", "Monthly Cohorts", "Platform Health", "Sentiment Intelligence", "Data Explorer"]
+
+# Styling is deliberately component-oriented: the CSS only skins native
+# Streamlit widgets; data and functionality remain managed by Streamlit.
+st.markdown("""
+<style>
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&family=Manrope:wght@400;500;600;700;800&family=Material+Symbols+Rounded&display=swap');
+:root {--canvas:#0c0d18;--surface:#151627;--surface2:#1b1c30;--border:#2b2d44;--muted:#989ab2;--accent:#9181ff;}
+html, body, [class*="st-"], [data-testid="stApp"], p, button, input {font-family:'DM Sans',sans-serif;}
+[data-testid="stAppViewContainer"] {background:radial-gradient(ellipse 720px 350px at 80% -10%,rgba(112,91,216,.12),transparent 70%),#0c0d18;}
+[data-testid="stHeader"] {background:transparent;}
+[data-testid="stToolbar"] {visibility:hidden;}
+[data-testid="stDecoration"] {display:none;}
+#MainMenu, footer, [data-testid="stStatusWidget"] {visibility:hidden;}
+.block-container {padding:1.85rem 2.2rem 3rem;max-width:1600px;}
+[data-testid="stSidebar"] {background:linear-gradient(180deg,#161729,#121323 65%,#111222);border-right:1px solid #292b42;overflow-x:hidden !important;}
+[data-testid="stSidebar"] > div {overflow-x:hidden !important;}
+[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] {overflow-x:hidden !important;}
+[data-testid="stSidebar"] * {box-sizing:border-box;min-width:0;}
+[data-testid="stSidebar"] [data-testid="stWidgetLabel"] {max-width:100%;}
+/* Streamlit renders collapse arrows using Material Symbols; force its real icon font. */
+[data-testid="stSidebarCollapseButton"] [data-testid="stIconMaterial"],
+[data-testid="stSidebarCollapsedControl"] [data-testid="stIconMaterial"],
+[data-testid="stSidebar"] [data-testid="stIconMaterial"] {
+  font-family:'Material Symbols Rounded' !important;
+  font-weight:normal !important;
+  font-style:normal !important;
+  font-size:22px !important;
+  line-height:1 !important;
+  letter-spacing:normal !important;
+  white-space:nowrap;
+  font-feature-settings:'liga';
+}
+/* In restricted network environments, hide the verbose glyph name when the
+   font fails to load and provide a compact visual fallback on the button. */
+[data-testid="stSidebarCollapseButton"] button {width:36px;max-width:36px;overflow:hidden;position:relative;}
+[data-testid="stSidebarCollapseButton"] button span {display:none !important;}
+[data-testid="stSidebarCollapseButton"] button::after {content:"❮";position:absolute;inset:0;display:grid;place-items:center;color:#B4ADD9;font:700 15px/1 'DM Sans',sans-serif;}
+[data-testid="stSidebarCollapsedControl"] button span {display:none !important;}
+[data-testid="stSidebarCollapsedControl"] button::after {content:"❯";color:#B4ADD9;font:700 15px/1 'DM Sans',sans-serif;}
+[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] [data-testid="stSelectbox"] {max-width:100%;}
+[data-testid="stSidebar"] [data-testid="stDateInput"] {max-width:100%;}
+[data-testid="stSidebar"] [data-testid="stDateInput"] input {min-width:0;font-size:.79rem;}
+
+[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] {padding:1.5rem .85rem 2rem;}
+[data-testid="stSidebar"] [data-testid="stWidgetLabel"] {color:#bfc0d4;font-size:.82rem;}
+[data-testid="stSidebar"] [data-testid="stRadio"] label {border-radius:10px;padding:.27rem .35rem;}
+[data-testid="stSidebar"] [data-testid="stRadio"] label:hover {background:#25263c;}
+[data-testid="stSidebar"] hr {border-color:#303247;margin:1.3rem 0;}
+[data-testid="stSidebar"] .stButton button {border:1px solid #3b3b5c;background:#202138;color:#dddafc;border-radius:10px;}
+[data-testid="stSidebar"] .stSelectbox > div > div,[data-testid="stSidebar"] [data-testid="stDateInput"] > div > div {background-color:#1b1d31;border-color:#3a3c54;}
+[data-testid="stMetric"] {border:1px solid #2b2d44;background:#171827;border-radius:16px;padding:19px 20px;}
+[data-testid="stMetricValue"] {color:#f3f3fa;font-weight:800;letter-spacing:-.04em;}
+[data-testid="stMetricLabel"] {color:#a5a5bd;}
+[data-testid="stDataFrame"] {border:1px solid #30314a;border-radius:14px;overflow:hidden;}
+[data-testid="stAlert"] {border-radius:13px;}
+h1,h2,h3 {font-family:'Manrope',sans-serif;letter-spacing:-.04em;}
+h2 {font-size:1.32rem !important;}
+.stTabs [data-baseweb="tab-list"] {gap:14px;}
+.stTabs [data-baseweb="tab"] {font-weight:600;}
+.hero {background:linear-gradient(109deg,rgba(100,81,203,.16),rgba(61,59,115,.08) 48%,rgba(42,163,166,.06));border:1px solid #333050;border-radius:20px;padding:26px 30px 23px;margin-bottom:18px;}
+.hero .kicker {font-size:.69rem;color:#afa5ff;text-transform:uppercase;letter-spacing:.19em;font-weight:800;margin-bottom:10px;}
+.hero h1 {font-size:2rem;line-height:1.2;margin:0;color:#f7f6ff;font-weight:800;}
+.hero p {font-size:.91rem;line-height:1.65;color:#aaaac1;margin:9px 0 0;}
+.kpi {position:relative;min-height:154px;border:1px solid #303148;background:linear-gradient(150deg,#1b1b2e,#151627);border-radius:17px;padding:18px 19px 14px;overflow:hidden;margin-bottom:.3rem;}
+.kpi:before {position:absolute;content:"";height:3px;left:20px;right:70%;top:0;background:var(--kpi-accent,#9181ff);border-radius:0 0 5px 5px;}
+.kpi .label {font-size:.79rem;color:#a4a4bd;font-weight:600;}
+.kpi .icon {float:right;padding:7px 10px;border:1px solid #343450;border-radius:10px;background:#22223b;color:var(--kpi-accent,#9181ff);font-size:1rem;}
+.kpi .value {font-family:Manrope,sans-serif;font-size:1.85rem;line-height:1.18;margin:19px 0 8px;letter-spacing:-.05em;font-weight:800;color:#fbfaff;}
+.kpi .hint {font-size:.72rem;color:#8a8ca7;}
+.panel-title {display:flex;gap:10px;align-items:center;color:#f5f4ff;font-family:Manrope,sans-serif;font-size:1.08rem;font-weight:750;margin:0 0 4px;}
+.panel-caption {color:#9192ad;font-size:.78rem;margin-bottom:12px;}
+.section-cap {color:#bdb2ff;text-transform:uppercase;letter-spacing:.13em;font-size:.7rem;font-weight:800;margin:22px 0 10px;}
+.section-line {height:1px;background:#2a2c43;margin:12px 0 20px;}
+.brand {display:flex;gap:11px;align-items:center;padding:6px 5px 8px;}
+.brand-logo {display:grid;place-items:center;width:38px;height:38px;border-radius:12px;background:linear-gradient(135deg,#8569ff,#af77ff);box-shadow:0 4px 24px rgba(148,115,255,.2);color:white;font-size:1.17rem;font-weight:900;}
+.brand strong {display:block;color:#faf9ff;font-family:Manrope,sans-serif;font-size:.96rem;letter-spacing:-.045em;}
+.brand small {color:#898da6;letter-spacing:.1em;font-size:.59rem;font-weight:800;}
+.nav-title {color:#797f9c;font-size:.69rem;letter-spacing:.12em;text-transform:uppercase;font-weight:800;margin:1.2rem .25rem .45rem;}
+.indicator {display:inline-block;border-radius:50%;width:8px;height:8px;margin-right:8px;background:#4bd4b7;box-shadow:0 0 0 3px rgba(75,212,183,.1);}
+.meta-row {font-size:.74rem;color:#8d91ac;line-height:1.8;}
+.filter-summary {margin:0 0 16px;padding:10px 14px;border:1px solid #303248;background:#161829;border-radius:12px;color:#aeb0ca;font-size:.77rem;}
+.filter-summary strong {color:#ddd9ff;}
+.no-results {margin:12px 0 22px;padding:23px;border:1px dashed #514b76;background:#1a1930;border-radius:17px;}
+.no-results h3 {font-size:1.04rem;margin:0 0 8px;color:#f6f4ff;}
+.no-results p {font-size:.84rem;color:#afb0ca;margin:0;}
+.footer-meta {margin-top:1.25rem;color:#8589a6;font-size:.71rem;letter-spacing:.03em;}
+.note {font-size:.78rem;color:#999bb3;margin:6px 0 15px;}
+.empty {padding:30px 25px;border:1px dashed #484562;border-radius:15px;background:#161727;color:#c2bed9;text-align:center;}
+.small-chip {display:inline-block;background:#24223b;color:#bcafff;border:1px solid #3c355f;border-radius:50px;font-size:.69rem;padding:5px 10px;font-weight:700;}
+.stat-row {display:flex;justify-content:space-between;gap:12px;background:#191a2e;border:1px solid #2c2d45;border-radius:12px;padding:14px 17px;margin-bottom:10px;}
+.stat-row span {color:#aaaac4;font-size:.8rem}.stat-row strong {color:#f5f3ff;font-weight:750;font-size:.84rem;}
+@media(max-width:1000px){.block-container{padding:1.25rem 1.1rem 2rem;}.hero{padding:20px 18px;}.hero h1{font-size:1.6rem;}.kpi .value{font-size:1.45rem;}}
+</style>
+""", unsafe_allow_html=True)
 
 
 @st.cache_data(ttl=90, show_spinner=False)
 def query(sql: str) -> pd.DataFrame:
-    """Execute a read-only SELECT against Spark Thrift Server and return columns."""
-    if not sql.lstrip().lower().startswith(("select", "with", "show", "describe")):
-        raise ValueError("Only read-only SQL is allowed from the dashboard")
+    """Execute read-only SQL via PyHive and preserve actual column names."""
+    if not re.match(r"^\s*(select|with|show|describe)\b", sql, re.IGNORECASE):
+        raise ValueError("Only read-only SQL is permitted")
     connection = hive.Connection(
         host=os.getenv("SPARK_THRIFT_HOST", "youtube-spark"),
         port=int(os.getenv("SPARK_THRIFT_PORT", "10000")),
-        username=os.getenv("SPARK_THRIFT_USER", "spark"),
-        auth="NOSASL",
+        username=os.getenv("SPARK_THRIFT_USER", "spark"), auth="NOSASL",
     )
     try:
         cursor = connection.cursor()
         try:
             cursor.execute(sql)
-            names = [item[0].split(".")[-1] for item in (cursor.description or [])]
-            return pd.DataFrame(cursor.fetchall(), columns=names)
+            cols = [item[0].split(".")[-1] for item in (cursor.description or [])]
+            return pd.DataFrame(cursor.fetchall(), columns=cols)
         finally:
             cursor.close()
     finally:
         connection.close()
 
 
-def safe_sql_text(value: str) -> str:
-    """Escape single quotes for values selected from trusted DB columns."""
-    return str(value).replace("'", "''")
+def escape(value: object) -> str:
+    """Escape interpolated content before adding it to HTML widgets."""
+    return html.escape(str(value), quote=True)
 
 
-def fmt(value, suffix: str = "") -> str:
-    """Format a metric; never convert unknown values to zero."""
+def fmt(value: object, compact: bool = True) -> str:
+    """Format real numeric values without replacing missing counters with zero."""
     if value is None or pd.isna(value):
         return "N/A"
     try:
-        value = float(value)
-        if abs(value) >= 1_000_000:
-            return f"{value / 1_000_000:,.2f}M{suffix}"
-        if abs(value) >= 1_000:
-            return f"{value / 1_000:,.1f}K{suffix}"
-        return f"{value:,.0f}{suffix}"
-    except (TypeError, ValueError):
+        n = float(value)
+    except (ValueError, TypeError):
         return str(value)
+    if compact and abs(n) >= 1e6:
+        return f"{n / 1e6:,.2f}M"
+    if compact and abs(n) >= 1e3:
+        return f"{n / 1e3:,.1f}K"
+    return f"{n:,.0f}"
 
 
-def num(frame: pd.DataFrame, field: str) -> float:
-    """Return the sum of observed non-null counters."""
-    if frame.empty or field not in frame:
+def total(df: pd.DataFrame, name: str) -> float:
+    """Aggregate available values for a displayed total."""
+    if name not in df or df.empty:
         return 0.0
-    return float(pd.to_numeric(frame[field], errors="coerce").sum())
+    return float(pd.to_numeric(df[name], errors="coerce").sum(min_count=1)) if df[name].notna().any() else 0.0
 
 
-def heading(title: str, description: str):
-    """Render a consistent, accessible page heading."""
-    st.markdown('<div class="dashboard-eyebrow">YouTube Intelligence / Analytics</div>', unsafe_allow_html=True)
-    st.title(title)
-    st.markdown(f'<div class="header-sub">{description}</div>', unsafe_allow_html=True)
+def hero(title: str, description: str, kicker: str = "ANALYTICS WORKSPACE") -> None:
+    """Render a premium page intro shared across navigation sections."""
+    st.markdown(f'<div class="hero"><div class="kicker">{escape(kicker)}</div><h1>{escape(title)}</h1><p>{escape(description)}</p></div>', unsafe_allow_html=True)
 
 
-def metric_row(frame: pd.DataFrame):
-    """Render metrics from the current filtered video-level dataset."""
-    c = st.columns(4)
-    specs = [
-        ("Videos analyzed", fmt(len(frame)), "Videos in selected period"),
-        ("Total views", fmt(num(frame, "view_count")), "Current cumulative counts"),
-        ("Total likes", fmt(num(frame, "like_count")), "Current cumulative counts"),
-        ("Comments ingested", fmt(num(frame, "ingested_top_level_comments")), "Top-level, in Silver"),
+def kpi(label: str, value: object, icon: str, hint: str, accent: str = PURPLE) -> None:
+    """Display a metric card without fabricated percentage deltas."""
+    st.markdown(f'<div class="kpi" style="--kpi-accent:{accent}"><span class="icon">{escape(icon)}</span><div class="label">{escape(label)}</div><div class="value">{escape(value)}</div><div class="hint">{escape(hint)}</div></div>', unsafe_allow_html=True)
+
+
+def metrics(df: pd.DataFrame) -> None:
+    """Draw executive metrics computed from the filtered video grain."""
+    cards = [
+        ("Videos analyzed", fmt(len(df), False), "▣", "Videos in the current selection", PURPLE),
+        ("Total views", fmt(total(df, "view_count")), "◉", "Current cumulative views", CYAN),
+        ("Total likes", fmt(total(df, "like_count")), "♡", "Current cumulative likes", PINK),
+        ("Comments ingested", fmt(total(df, "ingested_top_level_comments"), False), "☷", "Top-level comments in Silver", "#FFBC73"),
     ]
-    for column, (label, value, help_text) in zip(c, specs):
-        column.metric(label, value, help=help_text)
+    for col, card in zip(st.columns(4, gap="medium"), cards):
+        with col:
+            kpi(*card)
 
 
-def plot_bar(frame: pd.DataFrame, category: str, value: str, title: str, horizontal: bool = True):
-    """Draw Nimbus-style ranking charts with proper quantitative encodings."""
+def section(title: str, caption: str = "") -> None:
+    """Small section header that does not overtake the chart content."""
+    st.markdown(f'<div class="panel-title">{escape(title)}</div><div class="panel-caption">{escape(caption)}</div>', unsafe_allow_html=True)
+
+
+def bar_chart(df: pd.DataFrame, category: str, value: str, *, height: int = 300, color: str = PURPLE, horizontal: bool = True) -> None:
+    """Create accessible Altair rankings with hover tooltips and dark-theme styling."""
+    if df.empty or category not in df or value not in df:
+        st.markdown('<div class="empty">No records for this selection.</div>', unsafe_allow_html=True)
+        return
+    frame = df[[category, value]].copy()
+    frame[value] = pd.to_numeric(frame[value], errors="coerce")
+    frame[category] = frame[category].fillna("Unknown").astype(str)
+    frame = frame.dropna(subset=[value])
     if frame.empty:
-        st.info("Aucune donnée pour les filtres sélectionnés.")
+        st.info("This metric is unavailable for the selected records.")
         return
-    source = frame.copy()
-    source[value] = pd.to_numeric(source[value], errors="coerce")
-    source = source.dropna(subset=[value])
-    if source.empty:
-        st.info("La métrique est indisponible pour cette sélection.")
-        return
+    tip = [alt.Tooltip(category, type="nominal", title="Item"), alt.Tooltip(value, type="quantitative", title="Value", format=",.0f")]
     if horizontal:
-        chart = alt.Chart(source).mark_bar(cornerRadiusEnd=5, color=PRIMARY).encode(
-            y=alt.Y(f"{category}:N", sort="-x", title=None),
-            x=alt.X(f"{value}:Q", title=None),
-            tooltip=[alt.Tooltip(category, type="nominal"), alt.Tooltip(value, type="quantitative", format=",.2f")],
-        )
+        enc = dict(y=alt.Y(f"{category}:N", sort="-x", title=None, axis=alt.Axis(labelLimit=175)), x=alt.X(f"{value}:Q", title=None, axis=alt.Axis(format="~s")), tooltip=tip)
     else:
-        chart = alt.Chart(source).mark_bar(cornerRadiusEnd=5, color=PRIMARY).encode(
-            x=alt.X(f"{category}:N", sort=None, title=None),
-            y=alt.Y(f"{value}:Q", title=None),
-            tooltip=[alt.Tooltip(category, type="nominal"), alt.Tooltip(value, type="quantitative", format=",.2f")],
-        )
-    st.subheader(title)
-    st.altair_chart(chart.properties(height=320), use_container_width=True)
+        enc = dict(x=alt.X(f"{category}:N", sort=None, title=None, axis=alt.Axis(labelAngle=-25)), y=alt.Y(f"{value}:Q", title=None, axis=alt.Axis(format="~s")), tooltip=tip)
+    chart = alt.Chart(frame).mark_bar(color=color, cornerRadiusEnd=6, size=20).encode(**enc).properties(height=height)
+    chart = chart.configure_view(stroke=None).configure_axis(gridColor=GRID, gridOpacity=.65, labelColor="#A5A6BE", titleColor="#A5A6BE", domain=False, tickColor=GRID).configure(background=BG)
+    st.altair_chart(chart, use_container_width=True)
 
 
-# Global navigation and filters, applied identically on each analytics page.
+def data_table(df: pd.DataFrame, *, height: int = 390) -> None:
+    """Display a scrollable table with balanced use of screen space."""
+    st.dataframe(df, use_container_width=True, hide_index=True, height=height)
+
+
+# Sidebar: global controls apply to the analytics pages (not to platform health).
 with st.sidebar:
-    st.markdown("## ▶ YouTube Intelligence")
-    st.caption("ANALYTICS & PLATFORM MONITORING")
+    st.markdown('<div class="brand"><div class="brand-logo">▶</div><div><strong>YouTube Intelligence</strong><small>ANALYTICS PLATFORM</small></div></div>', unsafe_allow_html=True)
+    st.markdown('<div class="nav-title">WORKSPACE</div>', unsafe_allow_html=True)
+    page = st.radio("Workspace", NAV, label_visibility="collapsed", index=0)
     st.divider()
-    page = st.radio("Workspace", ["Overview", "Video Analytics", "Channel Analytics", "Monthly Cohorts", "Platform Health", "Sentiment Intelligence", "Data Explorer"], label_visibility="collapsed")
+    st.markdown('<div class="nav-title">GLOBAL FILTERS</div>', unsafe_allow_html=True)
+    period = st.selectbox(
+        "Date range",
+        ["All time", "Last 7 days", "Last 30 days", "Last 90 days", "Last 12 months", "Custom"],
+        index=0,
+        key="period",
+    )
+    date_dimension = st.selectbox(
+        "Time dimension", ["Publication date", "Ingestion date"],
+        help="Selects videos by publication or latest recorded ingestion date. It does not reconstruct views accrued in the selected period.",
+    )
+    today = datetime.now(timezone.utc).date()
+    date_selection = None
+    if period == "Custom":
+        # Two compact fields prevent Streamlit's native combined range widget
+        # from overflowing the sidebar at narrow viewport widths.
+        start_date = st.date_input(
+            "From (UTC)", value=today - timedelta(days=365),
+            max_value=today, format="YYYY-MM-DD", key="custom_from",
+        )
+        end_date = st.date_input(
+            "To (UTC)", value=today,
+            max_value=today, format="YYYY-MM-DD", key="custom_to",
+        )
+        date_selection = (start_date, end_date)
+    st.markdown('<div class="meta-row">Dates are evaluated in UTC.<br>Views and likes are cumulative observations.</div>', unsafe_allow_html=True)
     st.divider()
-    st.markdown("**Global filters**")
-    range_mode = st.selectbox("Date range", ["All time", "Last 7 days", "Last 30 days", "Last 90 days", "Last 12 months", "Custom"], index=0)
-    date_dimension = st.selectbox("Date dimension", ["Publication date", "Ingestion date"], help="Publication date is usually preferred for content analysis.")
-    today = date.today()
-    selection = ()
-    if range_mode == "Custom":
-        selection = st.date_input("Choose period", (today - timedelta(days=365), today))
-    st.caption("All dates are UTC. Filters select videos, not the dates when views were accrued.")
-    st.divider()
-    if st.button("↻ Refresh data", use_container_width=True):
+    if st.button("↻  Refresh SQL data", use_container_width=True):
         query.clear()
         st.rerun()
+    st.markdown('<div class="meta-row"><span class="indicator"></span> Iceberg Gold · SQL connected when queries succeed</div>', unsafe_allow_html=True)
 
+# The first query confirms a readable Gold catalog before the rest of the page.
 try:
     channels_df = query(f"SELECT DISTINCT channel_id, channel_title FROM {TABLES['video']} ORDER BY channel_title")
     if channels_df.empty:
-        st.warning("Gold is accessible, but contains no video rows.")
+        hero("No Gold data", "The catalog is reachable but currently contains no videos.", "DATA STATUS")
         st.stop()
 except Exception as exc:
-    heading("Connection unavailable", "The dashboard requires a running Spark Thrift Server with the lakehouse catalog enabled.")
-    st.error(f"Unable to reach Spark SQL: {exc}")
-    st.code("SPARK_THRIFT_HOST=youtube-spark\nSPARK_THRIFT_PORT=10000", language="bash")
-    st.info("No placeholder data is displayed. See README.md for setup and diagnostics.")
+    hero("Connection unavailable", "Spark SQL could not provide the live Iceberg Gold dataset.", "CONNECTION STATUS")
+    st.error(f"Spark SQL error: {str(exc)[:800]}")
+    st.code(f"SPARK_THRIFT_HOST={os.getenv('SPARK_THRIFT_HOST', 'youtube-spark')}\nSPARK_THRIFT_PORT={os.getenv('SPARK_THRIFT_PORT', '10000')}\nSPARK_THRIFT_USER={os.getenv('SPARK_THRIFT_USER', 'spark')}")
+    st.caption("No synthetic values are displayed. Check Spark Thrift Server and its Iceberg classpath.")
     st.stop()
 
 with st.sidebar:
-    choices = ["All channels"] + list(channels_df["channel_title"].dropna().unique())
-    chosen_channel = st.selectbox("Channel", choices)
+    channel_options = ["All channels"] + sorted(channels_df["channel_title"].dropna().astype(str).unique().tolist())
+    selected_channel = st.selectbox("Channel", channel_options)
 
-predicates = []
-if chosen_channel != "All channels":
-    predicates.append(f"channel_title = '{safe_sql_text(chosen_channel)}'")
-column = "published_at" if date_dimension == "Publication date" else "source_video_ingested_at"
-if range_mode in {"Last 7 days", "Last 30 days", "Last 90 days", "Last 12 months"}:
-    days = {"Last 7 days": 7, "Last 30 days": 30, "Last 90 days": 90, "Last 12 months": 365}[range_mode]
-    predicates.append(f"{column} >= TIMESTAMP '{(today - timedelta(days=days)).isoformat()} 00:00:00'")
-    predicates.append(f"{column} < TIMESTAMP '{(today + timedelta(days=1)).isoformat()} 00:00:00'")
-elif range_mode == "Custom":
-    if len(selection) != 2:
-        st.info("Choisis une date de début et une date de fin.")
+filters: list[str] = []
+if selected_channel != "All channels":
+    # Values originate from the read-only channel list, but must still be escaped.
+    filters.append("channel_title = '" + selected_channel.replace("'", "''") + "'")
+time_field = "published_at" if date_dimension == "Publication date" else "source_video_ingested_at"
+if period in {"Last 7 days", "Last 30 days", "Last 90 days", "Last 12 months"}:
+    days = {"Last 7 days": 7, "Last 30 days": 30, "Last 90 days": 90, "Last 12 months": 365}[period]
+    start = today - timedelta(days=days)
+    end_exclusive = today + timedelta(days=1)
+    filters += [f"{time_field} >= TIMESTAMP '{start} 00:00:00'", f"{time_field} < TIMESTAMP '{end_exclusive} 00:00:00'"]
+elif period == "Custom":
+    if not isinstance(date_selection, (tuple, list)) or len(date_selection) != 2:
+        st.info("Select both the start and end dates to apply the filter.")
         st.stop()
-    start, end = selection
+    start, end = date_selection
     if start > end:
-        st.error("La date de début doit précéder la date de fin.")
+        st.error("Start date must precede end date.")
         st.stop()
-    predicates.append(f"{column} >= TIMESTAMP '{start.isoformat()} 00:00:00'")
-    predicates.append(f"{column} < TIMESTAMP '{(end + timedelta(days=1)).isoformat()} 00:00:00'")
-where = "WHERE " + " AND ".join(predicates) if predicates else ""
+    filters += [f"{time_field} >= TIMESTAMP '{start} 00:00:00'", f"{time_field} < TIMESTAMP '{end + timedelta(days=1)} 00:00:00'"]
+where = ("WHERE " + " AND ".join(filters)) if filters else ""
 
+# Health queries are independent of the content filter but video data for the
+# current selection is loaded for every page to keep widgets consistent.
 try:
     videos = query(f"SELECT * FROM {TABLES['video']} {where}")
 except Exception as exc:
-    st.error(f"Gold query failed: {exc}")
+    st.error(f"The filtered Gold query failed: {str(exc)[:800]}")
     st.stop()
 
+def empty_selection_message() -> None:
+    """Explain why filtering can legitimately produce an empty analytical cohort."""
+    st.markdown(
+        '<div class="no-results"><h3>No videos match your current filters</h3>'
+        '<p>The selected channel or date range has no matching video publication/ingestion records. '
+        'Use <strong>All time</strong> or extend the dates. Existing Gold data has not been deleted.</p></div>', unsafe_allow_html=True,
+    )
+
+
+# Show the active filter near the workspace rather than burying context in sidebar.
+filter_description = (
+    f"<strong>Channel:</strong> {escape(selected_channel)}"
+    f" &nbsp;·&nbsp; <strong>Period:</strong> {escape(period)}"
+    f" &nbsp;·&nbsp; <strong>Dimension:</strong> {escape(date_dimension)}"
+)
+st.markdown(f'<div class="filter-summary">{filter_description}</div>', unsafe_allow_html=True)
+
 if page == "Overview":
-    heading("Performance overview", "A consolidated, current snapshot of YouTube content performance.")
-    metric_row(videos)
-    st.caption("Views and likes are cumulative observations, not views gained during the selected range.")
-    left, right = st.columns([1.3, 1])
+    hero("Performance overview", "Your content intelligence command center — audience reach, channel performance and ingestion coverage.", "EXECUTIVE OVERVIEW")
+    metrics(videos)
+    st.markdown('<div class="note">Snapshot metrics represent the latest available cumulative YouTube counters, not activity accrued during the selected dates.</div>', unsafe_allow_html=True)
+    if videos.empty:
+        empty_selection_message()
+    left, right = st.columns([1.05, 1], gap="large")
     with left:
-        summary = videos.groupby("channel_title", dropna=False).agg(views=("view_count", "sum"), videos=("video_id", "count")).reset_index()
-        plot_bar(summary, "channel_title", "views", "Views by channel")
+        section("Reach by channel", "Cumulative views across analyzed videos")
+        if not videos.empty:
+            channel_summary = videos.groupby("channel_title", dropna=False).agg(total_views=("view_count", "sum")).reset_index()
+            bar_chart(channel_summary, "channel_title", "total_views", height=320, color=PURPLE)
+        else:
+            st.info("No videos in the selected range.")
     with right:
-        top = videos.sort_values("view_count", ascending=False).head(7)[["title", "view_count"]].copy()
-        top["video"] = top["title"].fillna("Untitled").str.slice(0, 44)
-        plot_bar(top, "video", "view_count", "Top videos")
-    st.markdown('<div class="section-eyebrow">Data completeness</div>', unsafe_allow_html=True)
-    a, b, c = st.columns(3)
-    a.metric("Videos with comment count", f"{videos['youtube_comment_count'].notna().sum()} / {len(videos)}")
-    b.metric("Videos with views count", f"{videos['view_count'].notna().sum()} / {len(videos)}")
-    c.metric("Videos with engagement rate", f"{videos['engagement_rate_pct'].notna().sum()} / {len(videos)}")
+        section("Top performing videos", "Ranked by cumulative views")
+        if not videos.empty:
+            top = videos.sort_values("view_count", ascending=False).head(7).copy()
+            top["video"] = top["title"].fillna("Untitled").str.slice(0, 29)
+            bar_chart(top, "video", "view_count", height=320, color=CYAN)
+        else:
+            st.info("No videos in the selected range.")
+    st.markdown('<div class="section-cap">Data confidence</div>', unsafe_allow_html=True)
+    cols = st.columns(3)
+    quality = [
+        ("Comment-count coverage", f"{videos['youtube_comment_count'].notna().sum()} / {len(videos)}", "Videos reporting YouTube comment counts"),
+        ("View-count coverage", f"{videos['view_count'].notna().sum()} / {len(videos)}", "Videos with a recorded view count"),
+        ("Engagement coverage", f"{videos['engagement_rate_pct'].notna().sum()} / {len(videos)}", "Videos with calculable engagement"),
+    ]
+    for col, card in zip(cols, quality):
+        with col:
+            kpi(card[0], card[1], "✓", card[2], CYAN)
 
 elif page == "Video Analytics":
-    heading("Video intelligence", "Rank, search and compare performance across individual videos.")
-    metric_row(videos)
-    sort_choice = st.selectbox("Rank by", ["view_count", "like_count", "engagement_rate_pct", "average_views_per_day_since_publication"])
-    search = st.text_input("Search title or video ID", placeholder="Search videos...")
-    filtered = videos
+    hero("Video intelligence", "Discover the most influential content and investigate performance across every video.", "CONTENT PERFORMANCE")
+    metrics(videos)
+    if videos.empty:
+        empty_selection_message()
+    st.markdown('<div class="section-cap">Explore videos</div>', unsafe_allow_html=True)
+    controls = st.columns([1.3, .7])
+    with controls[0]:
+        search = st.text_input("Search videos", placeholder="Search title or video ID…")
+    with controls[1]:
+        ranking = st.selectbox("Rank by", ["view_count", "like_count", "engagement_rate_pct", "average_views_per_day_since_publication"], format_func=lambda s: {"view_count":"Views", "like_count":"Likes", "engagement_rate_pct":"Engagement (%)", "average_views_per_day_since_publication":"Average views/day"}[s])
+    selected = videos.copy()
     if search:
-        match = videos["title"].fillna("").str.contains(search, case=False, regex=False) | videos["video_id"].fillna("").str.contains(search, case=False, regex=False)
-        filtered = videos.loc[match]
-    st.dataframe(filtered.sort_values(sort_choice, ascending=False)[["title", "channel_title", "published_at", "view_count", "like_count", "youtube_comment_count", "ingested_top_level_comments", "engagement_rate_pct", "video_id"]], use_container_width=True, hide_index=True)
-    ranked = filtered.sort_values(sort_choice, ascending=False).head(12).copy()
-    ranked["video"] = ranked["title"].fillna("Untitled").str.slice(0, 48)
-    plot_bar(ranked, "video", sort_choice, "Video ranking")
+        mask = selected["title"].fillna("").str.contains(search, case=False, regex=False) | selected["video_id"].fillna("").str.contains(search, case=False, regex=False)
+        selected = selected.loc[mask]
+    overview_col, detail_col = st.columns([.95, 1.2], gap="large")
+    with overview_col:
+        section("Performance ranking", f"Top {min(len(selected),10)} results")
+        top = selected.sort_values(ranking, ascending=False).head(10).copy()
+        top["video"] = top["title"].fillna("Untitled").str.slice(0, 29)
+        bar_chart(top, "video", ranking, height=375, color=PURPLE)
+    with detail_col:
+        section("Video details", "Select a video to inspect its available metrics")
+        if selected.empty:
+            st.info("No matching video. Clear the search or expand your date range.")
+        else:
+            options = selected.sort_values(ranking, ascending=False)
+            by_id = {str(row.video_id): row for row in options.itertuples(index=False)}
+            video_id = st.selectbox("Video", list(by_id), format_func=lambda v: str(by_id[v].title)[:65], label_visibility="collapsed")
+            item = by_id[video_id]
+            st.markdown(f'<div class="stat-row"><span>Channel</span><strong>{escape(item.channel_title)}</strong></div><div class="stat-row"><span>Views</span><strong>{escape(fmt(item.view_count, False))}</strong></div><div class="stat-row"><span>Likes</span><strong>{escape(fmt(item.like_count, False))}</strong></div><div class="stat-row"><span>Engagement rate</span><strong>{escape("N/A" if pd.isna(item.engagement_rate_pct) else f"{item.engagement_rate_pct:.2f}%")}</strong></div>', unsafe_allow_html=True)
+            st.link_button("▶  Open on YouTube", f"https://www.youtube.com/watch?v={video_id}", use_container_width=True)
+    st.markdown('<div class="section-cap">Video catalog</div>', unsafe_allow_html=True)
+    show = ["title", "channel_title", "published_at", "view_count", "like_count", "youtube_comment_count", "ingested_top_level_comments", "engagement_rate_pct", "video_id"]
+    data_table(selected.sort_values(ranking, ascending=False)[show], height=390)
 
 elif page == "Channel Analytics":
-    heading("Channel intelligence", "Compare channel KPIs from the videos included in your selection.")
-    metric_row(videos)
-    st.info("The global filters recompute channel totals from filtered video rows. The published Gold channel aggregates represent the unfiltered full sample.")
-    group = videos.groupby("channel_title", dropna=False).agg(videos_analyzed=("video_id", "count"), total_views=("view_count", "sum"), total_likes=("like_count", "sum"), ingested_comments=("ingested_top_level_comments", "sum"), videos_with_complete_engagement=("engagement_rate_pct", "count")).reset_index()
-    st.dataframe(group, hide_index=True, use_container_width=True)
-    plot_bar(group, "channel_title", "total_views", "Channel reach")
-    if chosen_channel == "All channels" and range_mode == "All time":
-        with st.expander("Published Gold channel metrics (full dataset)"):
-            st.dataframe(query(f"SELECT * FROM {TABLES['channel']}"), hide_index=True, use_container_width=True)
+    hero("Channel intelligence", "Compare content performance and data coverage between the channels in your sample.", "CHANNEL PERFORMANCE")
+    metrics(videos)
+    if videos.empty:
+        empty_selection_message()
+    st.markdown('<div class="note">Channel totals below are recomputed from the current filtered video selection. The stored Gold channel aggregates cover the entire sample.</div>', unsafe_allow_html=True)
+    if not videos.empty:
+        grouped = videos.groupby("channel_title", dropna=False).agg(videos=("video_id", "count"), views=("view_count", "sum"), likes=("like_count", "sum"), comments_ingested=("ingested_top_level_comments", "sum"), with_engagement=("engagement_rate_pct", "count")).reset_index()
+        a, b = st.columns(2, gap="large")
+        with a:
+            section("Channel reach", "Current cumulative views")
+            bar_chart(grouped, "channel_title", "views", height=330)
+        with b:
+            section("Publishing footprint", "Videos in the current selection")
+            bar_chart(grouped, "channel_title", "videos", height=330, color=CYAN)
+        st.markdown('<div class="section-cap">Channel comparison</div>', unsafe_allow_html=True)
+        data_table(grouped, height=245)
+    else:
+        st.info("No channel rows match these filters. Set Date range to All time or change the selected channel.")
+    if selected_channel == "All channels" and period == "All time":
+        with st.expander("Full-sample published Gold channel metrics"):
+            data_table(query(f"SELECT * FROM {TABLES['channel']}"), height=260)
 
 elif page == "Monthly Cohorts":
-    heading("Publication cohorts", "Current cumulative performance of videos grouped by their publication month.")
-    if videos.empty:
-        st.info("No published videos match the filters.")
-    else:
+    hero("Publication cohorts", "Understand how the content published in each month performs at the latest available snapshot.", "TEMPORAL ANALYSIS")
+    st.markdown('<div class="note">Publication cohorts are NOT a historical time series of views gained each month. Their totals are current cumulative counts.</div>', unsafe_allow_html=True)
+    if not videos.empty:
         cohort = videos.copy()
         cohort["publication_month"] = pd.to_datetime(cohort["published_at"], errors="coerce").dt.strftime("%Y-%m")
         cohort = cohort.dropna(subset=["publication_month"])
-        monthly = cohort.groupby("publication_month", as_index=False).agg(videos_analyzed=("video_id", "count"), total_views=("view_count", "sum"), total_likes=("like_count", "sum"))
-        st.caption("This is NOT a month-by-month history of views. Totals are current observed counters for publication cohorts.")
-        plot_bar(monthly, "publication_month", "total_views", "Cumulative views by publication cohort", horizontal=False)
-        st.dataframe(monthly, hide_index=True, use_container_width=True)
+        grouped = cohort.groupby("publication_month", as_index=False).agg(videos=("video_id", "count"), views=("view_count", "sum"), likes=("like_count", "sum"))
+        metrics(videos)
+        c1, c2 = st.columns(2, gap="large")
+        with c1:
+            section("Views by publication month", "Latest cumulative views per publication cohort")
+            bar_chart(grouped, "publication_month", "views", height=330, horizontal=False)
+        with c2:
+            section("Videos published", "Videos per publication cohort")
+            bar_chart(grouped, "publication_month", "videos", height=330, color=CYAN, horizontal=False)
+        st.markdown('<div class="section-cap">Cohort breakdown</div>', unsafe_allow_html=True)
+        data_table(grouped, height=290)
+    else:
+        empty_selection_message()
 
 elif page == "Platform Health":
-    heading("Platform health", "Read-only Gold data-quality and freshness checks; infrastructure probes are a separate integration.")
-    # Health must operate over ALL source data, irrespective of UI content filters.
-    raw = query(f"SELECT COUNT(*) AS video_rows, COUNT(DISTINCT video_id) AS unique_videos, SUM(CASE WHEN view_count IS NULL THEN 1 ELSE 0 END) AS missing_views, SUM(CASE WHEN youtube_comment_count IS NULL THEN 1 ELSE 0 END) AS missing_comment_counts, SUM(CASE WHEN view_count = 0 THEN 1 ELSE 0 END) AS zero_view_videos, MAX(computed_at) AS gold_last_computed_at FROM {TABLES['video']}")
-    gold = raw.iloc[0]
-    cols = st.columns(4)
-    cols[0].metric("Gold video rows", fmt(gold["video_rows"]))
-    cols[1].metric("Duplicate video IDs", fmt(int(gold["video_rows"]) - int(gold["unique_videos"])))
-    cols[2].metric("Missing comment counters", fmt(gold["missing_comment_counts"]))
-    cols[3].metric("Zero-view videos", fmt(gold["zero_view_videos"]))
-    st.subheader("Data freshness")
-    st.write("**Gold computed_at (UTC):**", gold["gold_last_computed_at"])
-    st.write("**Missing view counters:**", fmt(gold["missing_views"]))
-    st.caption("computed_at is the analytical build timestamp, not a heartbeat or proof that Kafka/HDFS is currently healthy.")
-    st.subheader("Service observability")
-    st.warning("Kafka consumer lag, PostgreSQL failed batches, HDFS capacity and Spark executor health are not instrumented in this MVP. Status: NOT MONITORED (not HEALTHY).")
-    with st.expander("Physical Iceberg tables"):
-        for key, table in TABLES.items():
+    hero("Platform health", "Operational visibility into data completeness, lineage and freshness — grounded in the actual lakehouse.", "DATA RELIABILITY")
+    st.markdown('<span class="small-chip">Gold data checks · Read-only</span>', unsafe_allow_html=True)
+    raw = query(f"SELECT COUNT(*) AS video_rows, COUNT(DISTINCT video_id) AS unique_videos, SUM(CASE WHEN view_count IS NULL THEN 1 ELSE 0 END) AS missing_views, SUM(CASE WHEN youtube_comment_count IS NULL THEN 1 ELSE 0 END) AS missing_comment_counts, SUM(CASE WHEN view_count = 0 THEN 1 ELSE 0 END) AS zero_view_videos, MAX(computed_at) AS last_gold_build FROM {TABLES['video']}")
+    h = raw.iloc[0]
+    health_cards = [
+        ("Gold records", fmt(h.video_rows, False), "▣", "Total records", PURPLE),
+        ("Duplicate IDs", fmt(int(h.video_rows)-int(h.unique_videos), False), "✓", "Video primary-key duplicates", CYAN),
+        ("Missing comment stats", fmt(h.missing_comment_counts, False), "!", "YouTube counters unavailable", "#FFBC73"),
+        ("Zero-view videos", fmt(h.zero_view_videos, False), "◉", "Recorded as zero, requires review", PINK),
+    ]
+    for col, card in zip(st.columns(4), health_cards):
+        with col:
+            kpi(*card)
+    st.markdown('<div class="section-cap">Freshness & completeness</div>', unsafe_allow_html=True)
+    left, right = st.columns(2, gap="large")
+    with left:
+        section("Data freshness", "Build timestamp, not a live infrastructure heartbeat")
+        computed = h.last_gold_build
+        st.markdown(f'<div class="stat-row"><span>Latest Gold computation</span><strong>{escape(computed)}</strong></div><div class="stat-row"><span>Missing view counters</span><strong>{escape(fmt(h.missing_views, False))}</strong></div>', unsafe_allow_html=True)
+    with right:
+        section("Gold table inventory", "Direct counts from Iceberg")
+        for name, table in TABLES.items():
             try:
                 count = query(f"SELECT COUNT(*) AS n FROM {table}").iloc[0]["n"]
-                st.write(f"`{table}` — {count} rows")
+                st.markdown(f'<div class="stat-row"><span>{escape(name)} metrics</span><strong>{escape(fmt(count, False))} rows</strong></div>', unsafe_allow_html=True)
             except Exception as exc:
-                st.error(f"{table}: {exc}")
+                st.warning(f"{name}: {exc}")
+    st.markdown('<div class="section-cap">Service observability</div>', unsafe_allow_html=True)
+    st.warning("Not monitored yet: Kafka consumer lag, PostgreSQL job failures, HDFS capacity, and Spark executor health. Historical Iceberg records cannot prove these services are currently healthy.")
 
 elif page == "Sentiment Intelligence":
-    heading("Sentiment intelligence", "Prepared for model inference over Silver comments.")
-    st.info("Sentiment predictions are not available yet. The dashboard will show coverage, model version and positive / neutral / negative distributions after your NLP pipeline is integrated.")
-    st.metric("Currently ingested top-level comments", fmt(num(videos, "ingested_top_level_comments")))
+    hero("Sentiment intelligence", "A future home for NLP classification, confidence and model version insights.", "NLP ANALYTICS")
+    st.markdown('<div class="empty"><div style="font-size:2rem;margin-bottom:6px">◈</div><b>Sentiment inference not connected</b><br><span style="color:#9999b5">The NLP model and prediction table will be integrated here. No artificial scores are displayed.</span></div>', unsafe_allow_html=True)
+    st.markdown('<div class="section-cap">Available ingestion baseline</div>', unsafe_allow_html=True)
+    kpi("Top-level comments ingested", fmt(total(videos, "ingested_top_level_comments"), False), "☷", "Available in Silver before sentiment inference", PURPLE)
 
 elif page == "Data Explorer":
-    heading("Data explorer", "Inspect the current filtered Gold sample, without direct HDFS file browsing.")
-    target = st.selectbox("Table", ["Filtered video_metrics", "All channel_metrics", "All channel_monthly_metrics"])
-    if target == "Filtered video_metrics":
-        frame = videos
-    elif target == "All channel_metrics":
-        frame = query(f"SELECT * FROM {TABLES['channel']}")
+    hero("Data explorer", "Browse, validate and export analytical records from the lakehouse without modifying the data.", "GOLD CATALOG")
+    selected = st.selectbox("Gold table", ["Filtered video_metrics", "All channel_metrics", "All channel_monthly_metrics"])
+    if selected == "Filtered video_metrics":
+        table_data = videos
+    elif selected == "All channel_metrics":
+        table_data = query(f"SELECT * FROM {TABLES['channel']}")
     else:
-        frame = query(f"SELECT * FROM {TABLES['monthly']}")
-    st.dataframe(frame, use_container_width=True, hide_index=True)
-    st.download_button("Download CSV", frame.to_csv(index=False).encode("utf-8"), file_name="youtube_gold_export.csv", mime="text/csv")
+        table_data = query(f"SELECT * FROM {TABLES['monthly']}")
+    st.markdown(f'<div class="note">{len(table_data)} records · {len(table_data.columns)} columns</div>', unsafe_allow_html=True)
+    data_table(table_data, height=540)
+    st.download_button("↓  Export as CSV", table_data.to_csv(index=False).encode("utf-8"), file_name="youtube_gold_export.csv", mime="text/csv")
 
-st.divider()
-st.caption("YouTube Intelligence · HDFS / Iceberg Gold · Live Spark SQL · No synthetic metrics")
+st.markdown('<div class="section-line"></div><div class="meta-row">YOUTUBE INTELLIGENCE  ·  APACHE ICEBERG / HDFS  ·  SPARK SQL  ·  REAL DATA ONLY</div>', unsafe_allow_html=True)
