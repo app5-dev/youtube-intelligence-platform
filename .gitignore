@@ -9,5 +9,9 @@ wheels/
 # Virtual environments
 .venv
 data/
+/archive.zip
+**/.pbi/
+*.pbix
+*.pbit
 .env
 .env.*

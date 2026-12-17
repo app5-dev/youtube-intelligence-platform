@@ -3,4 +3,7 @@
 .env
 .env.*
 data
+archive.zip
+powerbi
+docs
 **/__pycache__
