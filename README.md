@@ -2,10 +2,6 @@
 
 ## Comment sentiment with Spark ML
 
-For a Power BI demo, import the [per-video CSV](reports/kaggle/video_sentiment.csv).
-The [evaluation notes](reports/kaggle/README.md) explain the sample, quality
-limits and how to reproduce the results without a YouTube API key.
-
 This batch job reads public YouTube comments, scores each nonblank comment
 with [Cardiff NLP's multilingual XLM-RoBERTa](https://huggingface.co/cardiffnlp/twitter-xlm-roberta-base-sentiment),
 and publishes an Iceberg table for dashboards. Run it separately from video

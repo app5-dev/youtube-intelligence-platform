@@ -9,6 +9,5 @@ wheels/
 # Virtual environments
 .venv
 data/
-/archive.zip
 .env
 .env.*
