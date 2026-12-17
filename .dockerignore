@@ -3,4 +3,5 @@
 .env
 .env.*
 data
+archive.zip
 **/__pycache__

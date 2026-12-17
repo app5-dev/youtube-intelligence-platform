@@ -1,0 +1,61 @@
+{
+  "input_rows": 45005,
+  "duplicate_ids_removed": 264,
+  "blank_rows_removed": 5,
+  "model": "cardiffnlp/twitter-xlm-roberta-base-sentiment@f2f1202b1bdeb07342385c3f807f9c07cd8f5cf8:v1",
+  "archive_sha256": "5f70ee5c0d6a0b8d296cf130167222292ff98005200ef7d8ef4a3b91171542e1",
+  "evaluated": 44736,
+  "accuracy": 0.5446620171673819,
+  "majority_baseline": 0.5105954935622318,
+  "macro_f1": 0.5113052021108209,
+  "weighted_f1": 0.5595731761858471,
+  "per_class": {
+    "negative": {
+      "support": 3798,
+      "predicted": 13910,
+      "precision": 0.22580877066858376,
+      "recall": 0.8270142180094787,
+      "f1": 0.3547549130336571
+    },
+    "neutral": {
+      "support": 22842,
+      "predicted": 12306,
+      "precision": 0.7064033804648139,
+      "recall": 0.380570878206812,
+      "f1": 0.4946511892568567
+    },
+    "positive": {
+      "support": 18096,
+      "predicted": 18520,
+      "precision": 0.6766738660907128,
+      "recall": 0.6925287356321839,
+      "f1": 0.6845095040419489
+    }
+  },
+  "matrix_order": [
+    "negative",
+    "neutral",
+    "positive"
+  ],
+  "confusion_matrix": [
+    [
+      3141,
+      278,
+      379
+    ],
+    [
+      8540,
+      8693,
+      5609
+    ],
+    [
+      2229,
+      3335,
+      12532
+    ]
+  ],
+  "videos": 5917,
+  "distinct_inputs": 39829,
+  "video_report_comments": 43956,
+  "invalid_video_id_comments": 780
+}
